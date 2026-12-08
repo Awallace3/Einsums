@@ -110,6 +110,16 @@ elseif(EINSUMS_BUILD_PYTHON AND NOT CMAKE_CROSSCOMPILING)
   # has to travel under a different separator.
   string(REPLACE ";" "|" _dlpno_stages_prefix_path "${CMAKE_BINARY_DIR};${CMAKE_PREFIX_PATH}")
 
+  # EinsumsConfig re-finds Einsums' dependencies, so whatever steered the outer
+  # build's search (apiary kept in its own environment, a CUDA toolkit off the
+  # prefix path, a pinned BLAS vendor) has to reach the inner configure too.
+  set(_dlpno_stages_dir_args)
+  foreach(_var IN ITEMS Apiary_DIR CUDAToolkit_ROOT BLA_VENDOR)
+    if(DEFINED ${_var} AND NOT "${${_var}}" STREQUAL "")
+      list(APPEND _dlpno_stages_dir_args "-D${_var}=${${_var}}")
+    endif()
+  endforeach()
+
   externalproject_add(
     dlpno_stages_module
     SOURCE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/cpp
@@ -125,6 +135,7 @@ elseif(EINSUMS_BUILD_PYTHON AND NOT CMAKE_CROSSCOMPILING)
       "-DCMAKE_PREFIX_PATH=${_dlpno_stages_prefix_path}"
       -DPython3_EXECUTABLE=${Python_EXECUTABLE}
       -DPython_EXECUTABLE=${Python_EXECUTABLE}
+      ${_dlpno_stages_dir_args}
     # ExternalProject tracks no source-file dependencies of its own; the inner
     # ninja is the one that knows, and an up-to-date inner build is a no-op.
     BUILD_ALWAYS TRUE
