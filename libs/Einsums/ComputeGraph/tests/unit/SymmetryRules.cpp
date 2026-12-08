@@ -455,7 +455,7 @@ TEST_CASE("symmetry_at - a tensor a nested loop writes gives nothing", "[Compute
 
 namespace {
 
-constexpr int nQ = 3, no = 3, nv = 4;
+constexpr int nQ = 3, no = 3, n_vir = 4;
 
 /// A tensor whose values have @p desc, declared so the graph knows it.
 Tensor<double, 4> declared(std::string const &name, SymmetryDescriptor const &desc, std::size_t d0, std::size_t d1, std::size_t d2,
@@ -469,7 +469,7 @@ Tensor<double, 4> declared(std::string const &name, SymmetryDescriptor const &de
 /// The density-fitted particle ladder, H = B tau then R = H B, captured into @p graph.
 void capture_df_ladder(cg::Graph &graph, Tensor<double, 4> &R, Tensor<double, 3> const &B_first, Tensor<double, 4> const &tau,
                        Tensor<double, 3> const &B_second) {
-    auto                  &H = graph.create_zero_tensor<double, 5>("H", nQ, nv, nv, no, no);
+    auto                  &H = graph.create_zero_tensor<double, 5>("H", nQ, n_vir, n_vir, no, no);
     cg::CaptureGuard const guard(graph);
     cg::einsum("Q,a,f,i,j <- Q,a,e ; i,j,e,f", 0.0, &H, 1.0, B_first, tau);
     cg::einsum("i,j,a,b <- Q,a,f,i,j ; Q,b,f", 0.0, &R, 1.0, H, B_second);
@@ -489,10 +489,10 @@ cg::NodeId writer_of(cg::Graph const &graph, std::string_view name) {
 } // namespace
 
 TEST_CASE("contribution_symmetry - the DF ladder is symmetric under the (i,a)-(j,b) exchange", "[ComputeGraph][Symmetry]") {
-    auto const B   = create_random_tensor<double>("B", nQ, nv, nv);
-    auto const tau = declared("tau", pair_exchange(), no, no, nv, nv);
+    auto const B   = create_random_tensor<double>("B", nQ, n_vir, n_vir);
+    auto const tau = declared("tau", pair_exchange(), no, no, n_vir, n_vir);
     cg::Graph  graph("df_ladder");
-    auto      &R = graph.create_zero_tensor<double, 4>("R", no, no, nv, nv);
+    auto      &R = graph.create_zero_tensor<double, 4>("R", no, no, n_vir, n_vir);
     capture_df_ladder(graph, R, B, tau, B);
 
     auto const escape = cg::EscapeAnalysis::over(graph);
@@ -505,10 +505,10 @@ TEST_CASE("contribution_symmetry - the DF ladder is symmetric under the (i,a)-(j
 }
 
 TEST_CASE("contribution_symmetry - the DF ladder declines without tau's symmetry", "[ComputeGraph][Symmetry]") {
-    auto const B   = create_random_tensor<double>("B", nQ, nv, nv);
-    auto const tau = create_random_tensor<double>("tau", no, no, nv, nv);
+    auto const B   = create_random_tensor<double>("B", nQ, n_vir, n_vir);
+    auto const tau = create_random_tensor<double>("tau", no, no, n_vir, n_vir);
     cg::Graph  graph("df_ladder_undeclared");
-    auto      &R = graph.create_zero_tensor<double, 4>("R", no, no, nv, nv);
+    auto      &R = graph.create_zero_tensor<double, 4>("R", no, no, n_vir, n_vir);
     capture_df_ladder(graph, R, B, tau, B);
 
     auto const escape = cg::EscapeAnalysis::over(graph);
@@ -519,11 +519,11 @@ TEST_CASE("contribution_symmetry - the DF ladder declines without tau's symmetry
 }
 
 TEST_CASE("contribution_symmetry - the DF ladder declines with a different tensor in the second B slot", "[ComputeGraph][Symmetry]") {
-    auto const B   = create_random_tensor<double>("B", nQ, nv, nv);
-    auto const B2  = create_random_tensor<double>("B2", nQ, nv, nv);
-    auto const tau = declared("tau", pair_exchange(), no, no, nv, nv);
+    auto const B   = create_random_tensor<double>("B", nQ, n_vir, n_vir);
+    auto const B2  = create_random_tensor<double>("B2", nQ, n_vir, n_vir);
+    auto const tau = declared("tau", pair_exchange(), no, no, n_vir, n_vir);
     cg::Graph  graph("df_ladder_two_b");
-    auto      &R = graph.create_zero_tensor<double, 4>("R", no, no, nv, nv);
+    auto      &R = graph.create_zero_tensor<double, 4>("R", no, no, n_vir, n_vir);
     capture_df_ladder(graph, R, B, tau, B2);
 
     auto const escape = cg::EscapeAnalysis::over(graph);
@@ -534,10 +534,10 @@ TEST_CASE("contribution_symmetry - the DF ladder declines with a different tenso
 }
 
 TEST_CASE("contribution_symmetry - the DF ladder is not symmetric under i<->j alone", "[ComputeGraph][Symmetry]") {
-    auto const B   = create_random_tensor<double>("B", nQ, nv, nv);
-    auto const tau = declared("tau", pair_exchange(), no, no, nv, nv);
+    auto const B   = create_random_tensor<double>("B", nQ, n_vir, n_vir);
+    auto const tau = declared("tau", pair_exchange(), no, no, n_vir, n_vir);
     cg::Graph  graph("df_ladder_ij_only");
-    auto      &R = graph.create_zero_tensor<double, 4>("R", no, no, nv, nv);
+    auto      &R = graph.create_zero_tensor<double, 4>("R", no, no, n_vir, n_vir);
     capture_df_ladder(graph, R, B, tau, B);
 
     auto const escape = cg::EscapeAnalysis::over(graph);
@@ -549,12 +549,12 @@ TEST_CASE("contribution_symmetry - the DF ladder is not symmetric under i<->j al
 
 TEST_CASE("contribution_symmetry - the DF ladder declines when B changes between its two reads", "[ComputeGraph][Symmetry]") {
     // The two B factors trade places in the proof, which needs them to hold the same values.
-    auto       B   = create_random_tensor<double>("B", nQ, nv, nv);
-    auto const X   = create_random_tensor<double>("X", nQ, nv, nv);
-    auto const tau = declared("tau", pair_exchange(), no, no, nv, nv);
+    auto       B   = create_random_tensor<double>("B", nQ, n_vir, n_vir);
+    auto const X   = create_random_tensor<double>("X", nQ, n_vir, n_vir);
+    auto const tau = declared("tau", pair_exchange(), no, no, n_vir, n_vir);
     cg::Graph  graph("df_ladder_b_changes");
-    auto      &H = graph.create_zero_tensor<double, 5>("H", nQ, nv, nv, no, no);
-    auto      &R = graph.create_zero_tensor<double, 4>("R", no, no, nv, nv);
+    auto      &H = graph.create_zero_tensor<double, 5>("H", nQ, n_vir, n_vir, no, no);
+    auto      &R = graph.create_zero_tensor<double, 4>("R", no, no, n_vir, n_vir);
     {
         cg::CaptureGuard const guard(graph);
         cg::einsum("Q,a,f,i,j <- Q,a,e ; i,j,e,f", 0.0, &H, 1.0, B, tau);
@@ -572,10 +572,10 @@ TEST_CASE("contribution_symmetry - the DF ladder declines when B changes between
 TEST_CASE("contribution_symmetry - the conventional ladder takes the integral's own symmetry", "[ComputeGraph][Symmetry]") {
     // R_ijab = sum_ef tau_ijef V_abef with V_abef = V_bafe: the search exchanges e and f and uses
     // one generator of each factor.
-    auto const tau = declared("tau", pair_exchange(), no, no, nv, nv);
-    auto const V   = declared("V", pair_exchange(), nv, nv, nv, nv);
+    auto const tau = declared("tau", pair_exchange(), no, no, n_vir, n_vir);
+    auto const V   = declared("V", pair_exchange(), n_vir, n_vir, n_vir, n_vir);
     cg::Graph  graph("conventional_ladder");
-    auto      &R = graph.create_zero_tensor<double, 4>("R", no, no, nv, nv);
+    auto      &R = graph.create_zero_tensor<double, 4>("R", no, no, n_vir, n_vir);
     {
         cg::CaptureGuard const guard(graph);
         cg::einsum("i,j,a,b <- i,j,e,f ; a,b,e,f", 0.0, &R, 1.0, tau, V);
@@ -592,10 +592,10 @@ TEST_CASE("contribution_symmetry - the conventional ladder takes the integral's 
 
 TEST_CASE("contribution_symmetry - an antisymmetric amplitude gives an antisymmetric ladder", "[ComputeGraph][Symmetry]") {
     // Spin-orbital form: tau antisymmetric in (i,j), so the ladder is too, with sign -1.
-    auto const tau = declared("tau", SymmetryDescriptor{{SymmetryOp::swap(0, 1, -1), SymmetryOp::swap(2, 3, -1)}}, no, no, nv, nv);
-    auto const V   = create_random_tensor<double>("V", nv, nv, nv, nv);
+    auto const tau = declared("tau", SymmetryDescriptor{{SymmetryOp::swap(0, 1, -1), SymmetryOp::swap(2, 3, -1)}}, no, no, n_vir, n_vir);
+    auto const V   = create_random_tensor<double>("V", n_vir, n_vir, n_vir, n_vir);
     cg::Graph  graph("spin_orbital_ladder");
-    auto      &R = graph.create_zero_tensor<double, 4>("R", no, no, nv, nv);
+    auto      &R = graph.create_zero_tensor<double, 4>("R", no, no, n_vir, n_vir);
     {
         cg::CaptureGuard const guard(graph);
         cg::einsum("i,j,a,b <- i,j,e,f ; a,b,e,f", 0.0, &R, 1.0, tau, V);
@@ -613,12 +613,12 @@ TEST_CASE("contribution_symmetry - an antisymmetric amplitude gives an antisymme
 TEST_CASE("contribution_symmetry - an intermediate written twice is not inlined", "[ComputeGraph][Symmetry]") {
     // H's second write adds a term with no symmetry, so H is a factor of its own, and nothing is
     // known about it.
-    auto const B   = create_random_tensor<double>("B", nQ, nv, nv);
-    auto const Y   = create_random_tensor<double>("Y", nQ, nv, nv, no, no);
-    auto const tau = declared("tau", pair_exchange(), no, no, nv, nv);
+    auto const B   = create_random_tensor<double>("B", nQ, n_vir, n_vir);
+    auto const Y   = create_random_tensor<double>("Y", nQ, n_vir, n_vir, no, no);
+    auto const tau = declared("tau", pair_exchange(), no, no, n_vir, n_vir);
     cg::Graph  graph("df_ladder_two_writes");
-    auto      &H = graph.create_zero_tensor<double, 5>("H", nQ, nv, nv, no, no);
-    auto      &R = graph.create_zero_tensor<double, 4>("R", no, no, nv, nv);
+    auto      &H = graph.create_zero_tensor<double, 5>("H", nQ, n_vir, n_vir, no, no);
+    auto      &R = graph.create_zero_tensor<double, 4>("R", no, no, n_vir, n_vir);
     {
         cg::CaptureGuard const guard(graph);
         cg::einsum("Q,a,f,i,j <- Q,a,e ; i,j,e,f", 0.0, &H, 1.0, B, tau);
