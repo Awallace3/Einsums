@@ -17,6 +17,10 @@ take their three-index integrals from cuEST; only the DLPNO code differs.
     This port. :class:`~dlpno.psi4_source.CuestSource` builds ``(Q|iu)``,
     ``(Q|ij)`` and ``(Q|uv)`` with psi4's ``cuESTRawDF``; everything after that
     is the port's ComputeGraph code.
+``einsums-cpu``
+    The CPU baseline, for CPU nodes: psi4's DF SCF without cuEST, psi4's
+    DFHelper integrals, then the port on the host. Not in the default
+    ``--arms``; it belongs in a CPU job, never on a GPU node.
 
 Each (case, arm) runs in its own subprocess so neither inherits the other's
 device memory, threads or allocator state, and so a crash costs one row. The
@@ -59,7 +63,10 @@ SUITES = {
                "peptide_def2tzvp_ccsdt", "protein83_def2svp_ccsdt"],
     "smoke": ["pentane_def2svp_ccsd"],
 }
-ARMS = ("psi4", "einsums")
+ARMS = ("psi4", "einsums", "einsums-cpu")
+
+#: What --suite runs unless --arms says otherwise: the two GPU arms.
+DEFAULT_ARMS = ("psi4", "einsums")
 
 #: The port's phase rows, named as psi4's timers are so the columns line up.
 PORT_PHASES = (
@@ -111,8 +118,8 @@ def _max_rss_gib():
     return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 2 ** 20
 
 
-def run_scf(psi4, geom, basis, mem, threads, out_file):
-    """The SCF both arms share: DF with cuEST J/K, converged tightly."""
+def run_scf(psi4, geom, basis, mem, threads, out_file, cuest=True):
+    """The SCF every arm shares: DF, converged tightly; J/K from cuEST unless @p cuest is off."""
     psi4.core.clean()
     psi4.core.clean_options()
     psi4.core.clean_variables()
@@ -129,7 +136,7 @@ def run_scf(psi4, geom, basis, mem, threads, out_file):
         "d_convergence": 1e-10,
         "ints_tolerance": 1e-12,
         "save_jk": False,
-        "use_cuest": True,
+        "use_cuest": cuest,
         "cuest_mixed_precision": False,
     })
     t0 = time.perf_counter()
@@ -162,8 +169,9 @@ def arm_psi4(psi4, wfn, basis, method):
             "e_ccsd_total": psi4.variable("CCSD TOTAL ENERGY")}
 
 
-def arm_einsums(psi4, wfn, method, threads, in_core_gib):
-    """The port, taking its reference and integrals from the psi4/cuEST SCF."""
+def arm_einsums(psi4, wfn, method, threads, in_core_gib, integrals="cuest"):
+    """The port, taking its reference from the SCF and its integrals from @p integrals
+    (``"cuest"`` on the GPU, ``"dfhelper"`` on the host)."""
     import einsums  # noqa: F401  - only this arm loads einsums
     from dataclasses import replace
 
@@ -195,7 +203,7 @@ def arm_einsums(psi4, wfn, method, threads, in_core_gib):
     t0 = time.perf_counter()
     # Localization, the metric, dipoles and the DOI grid are all built here; the
     # cuEST plan is built later, at declare(), inside the DF Ints row.
-    reference = from_psi4(wfn, freeze_core=True, integrals="cuest", nthreads=threads)
+    reference = from_psi4(wfn, freeze_core=True, integrals=integrals, nthreads=threads)
     phases["Reference (localize, metric, grid)"] = time.perf_counter() - t0
 
     t0 = time.perf_counter()
@@ -243,9 +251,12 @@ def run_case(args):
     case_dir.mkdir(parents=True, exist_ok=True)
 
     t_wall = time.perf_counter()
-    e_scf, wfn, t_scf = run_scf(psi4, geom, basis, mem, args.threads, case_dir / "psi4.out")
-    result = arm_psi4(psi4, wfn, basis, method) if args.arm == "psi4" else \
-        arm_einsums(psi4, wfn, method, args.threads, args.in_core_gib)
+    on_cpu = args.arm == "einsums-cpu"
+    e_scf, wfn, t_scf = run_scf(psi4, geom, basis, mem, args.threads, case_dir / "psi4.out", cuest=not on_cpu)
+    if args.arm == "psi4":
+        result = arm_psi4(psi4, wfn, basis, method)
+    else:
+        result = arm_einsums(psi4, wfn, method, args.threads, args.in_core_gib, integrals="dfhelper" if on_cpu else "cuest")
     summary = {
         "case": args.case, "arm": args.arm, "geom": geom_key, "basis": basis, "method": method,
         "threads": args.threads, "in_core_gib": args.in_core_gib, "host": platform.node(), "cpu_model": _cpu_model(), "gpu": _gpu_name(),
@@ -303,7 +314,7 @@ def main():
     parser.add_argument("--suite", choices=sorted(SUITES))
     parser.add_argument("--case", choices=sorted(CASES))
     parser.add_argument("--arm", choices=ARMS, help="run one arm in this process (what --suite spawns)")
-    parser.add_argument("--arms", default=",".join(ARMS))
+    parser.add_argument("--arms", default=",".join(DEFAULT_ARMS), help=f"comma-separated, from {', '.join(ARMS)}")
     parser.add_argument("--out", required=True)
     parser.add_argument("--geoms", default=str(HERE / "fixtures" / "gpu_ladder_geometries.json"))
     parser.add_argument("--threads", type=int, default=int(os.environ.get("OMP_NUM_THREADS", "8")))
