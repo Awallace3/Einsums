@@ -18,9 +18,11 @@ take their three-index integrals from cuEST; only the DLPNO code differs.
     ``(Q|ij)`` and ``(Q|uv)`` with psi4's ``cuESTRawDF``; everything after that
     is the port's ComputeGraph code.
 ``einsums-cpu``
-    The CPU baseline, for CPU nodes: psi4's DF SCF without cuEST, psi4's
-    DFHelper integrals, then the port on the host. Not in the default
-    ``--arms``; it belongs in a CPU job, never on a GPU node.
+    The CPU baseline, for CPU nodes: psi4's DF SCF without cuEST, the dense
+    ``(Q|mn)`` from ``MintsHelper::ao_eri`` (the only host source serving all
+    three kinds the coupled-cluster layers read; it is unthreaded), then the
+    port on the host. Not in the default ``--arms``; it belongs in a CPU job,
+    never on a GPU node.
 
 Each (case, arm) runs in its own subprocess so neither inherits the other's
 device memory, threads or allocator state, and so a crash costs one row. The
@@ -171,7 +173,7 @@ def arm_psi4(psi4, wfn, basis, method):
 
 def arm_einsums(psi4, wfn, method, threads, in_core_gib, integrals="cuest"):
     """The port, taking its reference from the SCF and its integrals from @p integrals
-    (``"cuest"`` on the GPU, ``"dfhelper"`` on the host)."""
+    (``"cuest"`` on the GPU, ``"dense"`` on the host)."""
     import einsums  # noqa: F401  - only this arm loads einsums
     from dataclasses import replace
 
@@ -256,7 +258,7 @@ def run_case(args):
     if args.arm == "psi4":
         result = arm_psi4(psi4, wfn, basis, method)
     else:
-        result = arm_einsums(psi4, wfn, method, args.threads, args.in_core_gib, integrals="dfhelper" if on_cpu else "cuest")
+        result = arm_einsums(psi4, wfn, method, args.threads, args.in_core_gib, integrals="dense" if on_cpu else "cuest")
     summary = {
         "case": args.case, "arm": args.arm, "geom": geom_key, "basis": basis, "method": method,
         "threads": args.threads, "in_core_gib": args.in_core_gib, "host": platform.node(), "cpu_model": _cpu_model(), "gpu": _gpu_name(),
