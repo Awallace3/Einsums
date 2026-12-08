@@ -242,6 +242,9 @@ def arm_einsums(psi4, wfn, method, threads, in_core_gib, integrals="cuest"):
         "t_dlpno_s": t_cc + phases["Reference (localize, metric, grid)"],
         "phases": phases,
         "cuest_stages": src.timings() if hasattr(src, "timings") else {},
+        # Every energy term the calculation holds, so a disagreement with psi4 can be pinned to a term.
+        "components": {k: float(v) for k, v in vars(calc).items()
+                       if (k.startswith("e_") or k.startswith("de_")) and isinstance(v, (int, float))},
         "counts": {"strong": len(calc.ij_to_i_j_strong), "weak": len(calc.ij_to_i_j_weak),
                    "triplets": getattr(calc, "n_lmo_triplets", None)},
     }
