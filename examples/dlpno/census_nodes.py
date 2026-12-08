@@ -76,26 +76,36 @@ def main():
     sampler = None
     if args.sample:
         import threading
-        import traceback
 
         main_id = threading.get_ident()
         own = defaultdict(int)    # innermost port frame -> samples
         chain = defaultdict(int)  # every port frame on the stack (inclusive) -> samples
         stop = threading.Event()
 
+        def snapshot():
+            # Copy (file, line, function) out of the main thread's frames and drop every frame
+            # reference before returning: a frame held across the wait keeps its locals alive,
+            # and the port's memory-pool epochs refuse to close while a tensor is still borrowed.
+            frames = sys._current_frames()
+            frame = frames.get(main_id)
+            del frames
+            stack = []
+            while frame is not None:
+                code = frame.f_code
+                stack.append((code.co_filename, frame.f_lineno, code.co_name))
+                frame = frame.f_back
+            return stack  # innermost first
+
         def sample():
             while not stop.wait(0.005):
-                frame = sys._current_frames().get(main_id)
-                if frame is None:
-                    continue
                 seen, innermost = set(), None
-                for fs in traceback.extract_stack(frame)[::-1]:
-                    if "/dlpno/" not in fs.filename or "census_nodes" in fs.filename:
+                for filename, lineno, name in snapshot():
+                    if "/dlpno/" not in filename or "census_nodes" in filename:
                         continue
-                    key = f"{Path(fs.filename).name}:{fs.lineno} {fs.name}"
+                    key = f"{Path(filename).name}:{lineno} {name}"
                     if innermost is None:
                         innermost = key
-                    fn = f"{Path(fs.filename).name}:{fs.name}"
+                    fn = f"{Path(filename).name}:{name}"
                     if fn not in seen:
                         seen.add(fn)
                         chain[fn] += 1
