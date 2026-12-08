@@ -23,6 +23,9 @@ take their three-index integrals from cuEST; only the DLPNO code differs.
     three kinds the coupled-cluster layers read; it is unthreaded), then the
     port on the host. Not in the default ``--arms``; it belongs in a CPU job,
     never on a GPU node.
+``psi4-cpu``
+    psi4's own CPU DLPNO from a CPU SCF: the reference both GPU codes are held
+    to (energy agreement, not speed). CPU jobs only, like ``einsums-cpu``.
 
 Each (case, arm) runs in its own subprocess so neither inherits the other's
 device memory, threads or allocator state, and so a crash costs one row. The
@@ -65,7 +68,7 @@ SUITES = {
                "peptide_def2tzvp_ccsdt", "protein83_def2svp_ccsdt"],
     "smoke": ["pentane_def2svp_ccsd"],
 }
-ARMS = ("psi4", "einsums", "einsums-cpu")
+ARMS = ("psi4", "einsums", "einsums-cpu", "psi4-cpu")
 
 #: What --suite runs unless --arms says otherwise: the two GPU arms.
 DEFAULT_ARMS = ("psi4", "einsums")
@@ -146,8 +149,9 @@ def run_scf(psi4, geom, basis, mem, threads, out_file, cuest=True):
     return e_scf, wfn, time.perf_counter() - t0
 
 
-def arm_psi4(psi4, wfn, basis, method):
-    """psi4's GPU DLPNO, with exactly the options the GPU branch benchmarks with."""
+def arm_psi4(psi4, wfn, basis, method, gpu=True):
+    """psi4's DLPNO, with exactly the options the GPU branch benchmarks with; @p gpu off turns every
+    cuEST/GPU switch off, which is psi4's own CPU DLPNO (the reference the GPU branch reproduces)."""
     psi4.core.clean_options()
     psi4.core.clean_variables()
     psi4.set_options({
@@ -155,13 +159,13 @@ def arm_psi4(psi4, wfn, basis, method):
         "scf_type": "df",
         "freeze_core": True,
         "pno_convergence": "NORMAL",
-        "use_cuest": True,
+        "use_cuest": gpu,
         "cuest_mixed_precision": False,
-        "dlpno_cuest_df_ints": True,
-        "dlpno_cuest_pno_transform": True,
-        "dlpno_cuest_lmp2": True,
-        "dlpno_cuest_ccsd": True,
-        "dlpno_cuest_triples": True,
+        "dlpno_cuest_df_ints": gpu,
+        "dlpno_cuest_pno_transform": gpu,
+        "dlpno_cuest_lmp2": gpu,
+        "dlpno_cuest_ccsd": gpu,
+        "dlpno_cuest_triples": gpu,
         "dlpno_gpu_memory_mb": 0,
     })
     t0 = time.perf_counter()
@@ -253,10 +257,10 @@ def run_case(args):
     case_dir.mkdir(parents=True, exist_ok=True)
 
     t_wall = time.perf_counter()
-    on_cpu = args.arm == "einsums-cpu"
+    on_cpu = args.arm in ("einsums-cpu", "psi4-cpu")
     e_scf, wfn, t_scf = run_scf(psi4, geom, basis, mem, args.threads, case_dir / "psi4.out", cuest=not on_cpu)
-    if args.arm == "psi4":
-        result = arm_psi4(psi4, wfn, basis, method)
+    if args.arm in ("psi4", "psi4-cpu"):
+        result = arm_psi4(psi4, wfn, basis, method, gpu=not on_cpu)
     else:
         result = arm_einsums(psi4, wfn, method, args.threads, args.in_core_gib, integrals="dense" if on_cpu else "cuest")
     summary = {
