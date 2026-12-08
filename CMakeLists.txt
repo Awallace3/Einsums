@@ -987,7 +987,10 @@ if(EINSUMS_WITH_TESTS)
 
   # Doc tests live here rather than under EINSUMS_WITH_DOCUMENTATION (default OFF) so that an
   # ordinary build catches documentation drift. They need no Sphinx and no rendered manual.
-  add_subdirectory(docs/doctests)
+  # They are unit tests, so they follow that switch: Tests.Unit does not exist without it.
+  if(EINSUMS_WITH_TESTS_UNIT)
+    add_subdirectory(docs/doctests)
+  endif()
 endif()
 
 if(EINSUMS_WITH_EXAMPLES)
