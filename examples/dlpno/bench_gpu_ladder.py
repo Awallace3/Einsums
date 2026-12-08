@@ -162,7 +162,7 @@ def arm_psi4(psi4, wfn, basis, method):
             "e_ccsd_total": psi4.variable("CCSD TOTAL ENERGY")}
 
 
-def arm_einsums(psi4, wfn, method, threads):
+def arm_einsums(psi4, wfn, method, threads, in_core_gib):
     """The port, taking its reference and integrals from the psi4/cuEST SCF."""
     import einsums  # noqa: F401  - only this arm loads einsums
     from dataclasses import replace
@@ -199,7 +199,9 @@ def arm_einsums(psi4, wfn, method, threads):
     phases["Reference (localize, metric, grid)"] = time.perf_counter() - t0
 
     t0 = time.perf_counter()
-    cut = Thresholds.preset("NORMAL", method="cc")
+    # The port has no disk path, so its in-core budget is stated, not inferred: psi4 is granted its
+    # per-case memory and spills past it, the port holds everything and stops at the budget.
+    cut = Thresholds.preset("NORMAL", method="cc", in_core_memory=int(in_core_gib * 2**30))
     triples = method == "ccsd(t)"
     if triples:
         calc = DLPNOCCSDT(reference, replace(cut, t0_approximation=False), verbose=False)
@@ -243,10 +245,10 @@ def run_case(args):
     t_wall = time.perf_counter()
     e_scf, wfn, t_scf = run_scf(psi4, geom, basis, mem, args.threads, case_dir / "psi4.out")
     result = arm_psi4(psi4, wfn, basis, method) if args.arm == "psi4" else \
-        arm_einsums(psi4, wfn, method, args.threads)
+        arm_einsums(psi4, wfn, method, args.threads, args.in_core_gib)
     summary = {
         "case": args.case, "arm": args.arm, "geom": geom_key, "basis": basis, "method": method,
-        "threads": args.threads, "host": platform.node(), "cpu_model": _cpu_model(), "gpu": _gpu_name(),
+        "threads": args.threads, "in_core_gib": args.in_core_gib, "host": platform.node(), "cpu_model": _cpu_model(), "gpu": _gpu_name(),
         "nbf": wfn.basisset().nbf(), "natom": wfn.molecule().natom(),
         "e_scf": e_scf, "t_scf_s": t_scf,
         "t_total_s": t_scf + result["t_dlpno_s"],
@@ -272,7 +274,8 @@ def run_suite(args):
                 rows.append(json.loads(summary.read_text()))
                 continue
             cmd = [sys.executable, str(Path(__file__).resolve()), "--case", case, "--arm", arm,
-                   "--out", str(out), "--geoms", args.geoms, "--threads", str(args.threads)]
+                   "--out", str(out), "--geoms", args.geoms, "--threads", str(args.threads),
+                   "--in-core-gib", str(args.in_core_gib)]
             (out / case / arm).mkdir(parents=True, exist_ok=True)
             with open(out / case / arm / "stdout.log", "w") as log:
                 rc = subprocess.run(cmd, stdout=log, stderr=subprocess.STDOUT).returncode
@@ -304,6 +307,8 @@ def main():
     parser.add_argument("--out", required=True)
     parser.add_argument("--geoms", default=str(HERE / "fixtures" / "gpu_ladder_geometries.json"))
     parser.add_argument("--threads", type=int, default=int(os.environ.get("OMP_NUM_THREADS", "8")))
+    parser.add_argument("--in-core-gib", type=float, default=96.0,
+                        help="the Einsums port's in-core budget (Thresholds.in_core_memory), GiB")
     parser.add_argument("--resume", action="store_true", help="skip (case, arm) cells with a summary already")
     args = parser.parse_args()
     if args.arm:
