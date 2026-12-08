@@ -60,6 +60,7 @@ set(ComputeGraphTests
     ExecutorBuilder.cpp
     GEMMBatching.cpp
     GPUPasses.cpp
+    GpuResidency.cpp
     GateFlags.cpp
     GraphCapture.cpp
     GraphFeatures.cpp

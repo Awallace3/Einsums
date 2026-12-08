@@ -7,6 +7,7 @@
 
 #include <Einsums/BLAS.hpp>
 #include <Einsums/ComputeGraph/Detail/BatchedGemm.hpp>
+#include <Einsums/ComputeGraph/Detail/ResidentOffer.hpp>
 #include <Einsums/ComputeGraph/Detail/ScalarDispatch.hpp>
 #include <Einsums/ComputeGraphTypes/Descriptors.hpp>
 #include <Einsums/Config/Namespace.hpp>
@@ -15,6 +16,7 @@
 #include <complex>
 #include <functional>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -99,6 +101,16 @@ GroupedGemmPlan<T> make_grouped_gemm_plan(GroupedBatchedGemmDescriptor const &d)
 }
 
 /**
+ * @brief Run a grouped batch on the device under the resident model, from the members' HOST
+ *        pointers, which are translated through the mirrors of the storages holding them.
+ *
+ * Returns false, having changed nothing, when any member lies outside a live mirror; the caller
+ * then runs on the host. Instantiated for float and double.
+ */
+template <typename T>
+EINSUMS_EXPORT bool resident_gemm_batch_grouped(GroupedGemmPlan<T> const &p, T const *const *a, T const *const *b, T *const *c);
+
+/**
  * @brief Extract every member's pointer and issue the call, in one pass.
  *
  * The extraction walk is threaded for the same reason the uniform node's is:
@@ -122,6 +134,17 @@ void extract_and_run_grouped(GroupedGemmPlan<T> const &p, BatchedGemmOperands co
         a_arr[i] = a_ops[i].data<T>();
         b_arr[i] = b_ops[i].data<T>();
         c_arr[i] = c_ops[i].data<T>();
+    }
+
+    // Under the resident model the runner offers this node the device (see ResidentOffer).
+    if (ResidentOffer *offer = current_resident_offer()) {
+        if constexpr (std::is_same_v<T, float> || std::is_same_v<T, double>) {
+            if (resident_gemm_batch_grouped<T>(p, a_arr.data(), b_arr.data(), c_arr.data())) {
+                offer->accept();
+                return;
+            }
+        }
+        offer->decline();
     }
 
     if (!profile_groups) {

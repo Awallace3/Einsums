@@ -14,6 +14,7 @@
 #include <Einsums/Errors/Error.hpp>
 #include <Einsums/Errors/ThrowException.hpp>
 #include <Einsums/GPU/DeviceVector.hpp>
+#include <Einsums/GPU/Residency.hpp>
 #include <Einsums/GPU/Runtime.hpp>
 #include <Einsums/Python/Protocol.hpp>
 #include <Einsums/Tensor/PendingInit.hpp>
@@ -563,7 +564,15 @@ APIARY_INSTANTIATE_AS("RuntimeTensorZ", GeneralRuntimeTensor<std::complex<double
      * @throws std::logic_error when the tensor has none (see @ref detail::readable), rather than
      *         exporting a null pointer that numpy would replace with an uninitialized array.
      */
-    [[nodiscard]] Pointer exported_data() { return detail::readable(*this, "buffer export").data(); }
+    [[nodiscard]] Pointer exported_data() {
+        Pointer const out = detail::readable(*this, "buffer export").data();
+        // The export is writable, so a resident device copy is stale from here on; the host copy
+        // is brought current first, since the caller may read before (or instead of) writing.
+        if constexpr (!IsDeviceTensor) {
+            gpu::slot_host_write(_storage->mirror);
+        }
+        return out;
+    }
 
     /**
      * @copydoc data()
@@ -1364,7 +1373,7 @@ APIARY_INSTANTIATE_AS("RuntimeTensorZ", GeneralRuntimeTensor<std::complex<double
         assert(!_aliased && "materialize_into(): aliased tensors do not own storage to replace");
         // An owned buffer gives way to the external one; holding both would
         // waste the owned copy.
-        _storage->attach_external(ptr, std::move(owner));
+        _storage->attach_external(ptr, std::move(owner), _impl.size());
         _impl.set_data(ptr);
     }
 
@@ -1534,7 +1543,7 @@ APIARY_INSTANTIATE_AS("RuntimeTensorZ", GeneralRuntimeTensor<std::complex<double
 template <typename T>
 struct APIARY_EXPOSE
 // The same Python protocols as GeneralRuntimeTensor; at_view returns a nested view.
-APIARY_BUFFER_PROTOCOL APIARY_BUFFER_PROTOCOL_STD(data = data, rank = rank, dim = dim, stride = stride, element_type = T)
+APIARY_BUFFER_PROTOCOL APIARY_BUFFER_PROTOCOL_STD(data = exported_data, rank = rank, dim = dim, stride = stride, element_type = T)
 APIARY_INDEX_PROTOCOL_STD(element_type = T, rank = rank, dim = dim, at_element = at_element, set_element = set_element, at_view = at_view,
                           view_type = einsums::RuntimeTensorView<T>) APIARY_INSTANTIATE_AS("RuntimeTensorViewF", RuntimeTensorView<float>)
 APIARY_INSTANTIATE_AS("RuntimeTensorViewD", RuntimeTensorView<double>)
@@ -1714,6 +1723,21 @@ APIARY_INSTANTIATE_AS("RuntimeTensorViewZ", RuntimeTensorView<std::complex<doubl
      * @brief Return a pointer to the beginning of the data.
      */
     [[nodiscard]] Pointer data() { return _impl.data(); }
+
+    /**
+     * @brief The data pointer handed to Python's buffer protocol.
+     *
+     * The export is writable, so the device copy of the viewed storage, if resident, is brought
+     * to the host and then marked stale, as for the owning tensor's export.
+     */
+    [[nodiscard]] Pointer exported_data() {
+        if (_storage_ref != nullptr) {
+            gpu::slot_host_write(_storage_ref->mirror);
+        } else {
+            gpu::host_write(_impl.data(), 0);
+        }
+        return _impl.data();
+    }
 
     /**
      * @brief Return a pointer to the beginning of the data.

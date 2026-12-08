@@ -312,6 +312,16 @@ inline constinit cl::ConfigOption<bool> GraphVerifyLevels =
 inline constinit cl::ConfigOption<bool> GpuDisable =
     cl::config_flag("einsums:gpu:disable", "Keep every node on the host (GPUPlacement becomes a no-op)", "GPU", false);
 
+/// Keep the tensors device nodes touch on the device between nodes, replays and graphs.
+///
+/// A node with a device kernel runs on the device with its operands' storage mirrored there
+/// (gpu::Mirror); the mirror outlives the replay, so the next replay, or another graph over the
+/// same tensors, finds the data already resident. Host access - a host node, an eager call, a
+/// numpy export - brings the host copy current first. Off by default: the shadow model the
+/// placement passes plan for is unchanged.
+inline constinit cl::ConfigOption<bool> GpuResidency =
+    cl::config_flag("einsums:gpu:residency", "Keep device operands resident across nodes, replays and graphs", "GPU", false);
+
 /// Which placement policy chooses where each node runs as it is dispatched.
 ///
 /// `planned` runs a node where GPUPlacement put it, `host` runs every node on the host, and

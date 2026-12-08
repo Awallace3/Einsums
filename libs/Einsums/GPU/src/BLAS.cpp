@@ -10,6 +10,9 @@
 #include <Einsums/GPU/Stream.hpp>
 #include <Einsums/GPU/Types.hpp>
 
+#include <algorithm>
+#include <cstddef>
+#include <type_traits>
 #include <vector>
 
 #include "Narrow.hpp"
@@ -119,6 +122,135 @@ void zgemm(char transa, char transb, int64_t m, int64_t n, int64_t k, std::compl
     ::einsums::blas::vendor::zgemm(transa, transb, vendor_extent(m, "m"), vendor_extent(n, "n"), vendor_extent(k, "k"), alpha, a,
                                    vendor_extent(lda, "lda"), b, vendor_extent(ldb, "ldb"), beta, c, vendor_extent(ldc, "ldc"));
 #endif
+}
+
+// ===========================================================================
+// Grouped batched GEMM.
+// ===========================================================================
+
+namespace {
+
+#if defined(EINSUMS_HAVE_CUDA)
+/// A per-thread device buffer for the pointer arrays a batched cuBLAS call reads from device
+/// memory. Reused across calls: the upload is a synchronous cudaMemcpy on the legacy stream,
+/// which waits for the previous call (queued on the blocking compute stream) to finish reading.
+void *device_pointer_scratch(void const *const *host, std::size_t count) {
+    struct Scratch {
+        void       *ptr{nullptr};
+        std::size_t capacity{0};
+        Scratch() = default;
+        Scratch(Scratch const &) = delete;
+        Scratch &operator=(Scratch const &) = delete;
+        ~Scratch() {
+            if (ptr != nullptr) {
+                (void)cudaFree(ptr);
+            }
+        }
+    };
+    thread_local Scratch scratch;
+    std::size_t const    bytes = count * sizeof(void *);
+    if (bytes > scratch.capacity) {
+        if (scratch.ptr != nullptr) {
+            gpu_catch(cudaFree(scratch.ptr));
+            scratch.ptr = nullptr;
+        }
+        std::size_t const grow = std::max(bytes, 2 * scratch.capacity);
+        gpu_catch(cudaMalloc(&scratch.ptr, grow));
+        scratch.capacity = grow;
+    }
+    if (bytes != 0) {
+        gpu_catch(cudaMemcpy(scratch.ptr, host, bytes, cudaMemcpyHostToDevice));
+    }
+    return scratch.ptr;
+}
+#endif
+
+template <typename T>
+void gemm_batch_grouped_impl(int group_count, char const *transa, char const *transb, int const *m, int const *n, int const *k,
+                             T const *alpha, T const *const *a, int const *lda, T const *const *b, int const *ldb, T const *beta,
+                             T *const *c, int const *ldc, int const *size) {
+    EINSUMS_GPU_MOCK_KERNEL_SCOPE;
+    std::size_t total = 0;
+    for (int g = 0; g < group_count; ++g) {
+        total += static_cast<std::size_t>(size[g]);
+    }
+    if (total == 0) {
+        return;
+    }
+#if defined(EINSUMS_HAVE_CUDA)
+    // One device array holding A's pointers, then B's, then C's.
+    std::vector<void const *> host_ptrs(3 * total);
+    for (std::size_t i = 0; i < total; ++i) {
+        host_ptrs[i]             = a[i];
+        host_ptrs[total + i]     = b[i];
+        host_ptrs[2 * total + i] = c[i];
+    }
+    auto *dev   = static_cast<void **>(device_pointer_scratch(host_ptrs.data(), host_ptrs.size()));
+    auto *dev_a = reinterpret_cast<T const *const *>(dev);
+    auto *dev_b = reinterpret_cast<T const *const *>(dev + total);
+    auto *dev_c = reinterpret_cast<T *const *>(dev + 2 * total);
+#    if defined(CUBLAS_VERSION) && CUBLAS_VERSION >= 120500
+    std::vector<cublasOperation_t> op_a(static_cast<std::size_t>(group_count)), op_b(static_cast<std::size_t>(group_count));
+    for (int g = 0; g < group_count; ++g) {
+        op_a[g] = to_vendor_op(char_to_op(transa[g]));
+        op_b[g] = to_vendor_op(char_to_op(transb[g]));
+    }
+    if constexpr (std::is_same_v<T, float>) {
+        gpu_blas_catch(cublasSgemmGroupedBatched(get_blas_handle(), op_a.data(), op_b.data(), m, n, k, alpha, dev_a, lda, dev_b, ldb, beta,
+                                                 dev_c, ldc, group_count, size));
+    } else {
+        gpu_blas_catch(cublasDgemmGroupedBatched(get_blas_handle(), op_a.data(), op_b.data(), m, n, k, alpha, dev_a, lda, dev_b, ldb, beta,
+                                                 dev_c, ldc, group_count, size));
+    }
+#    else
+    std::size_t first = 0;
+    for (int g = 0; g < group_count; ++g) {
+        if (size[g] != 0) {
+            auto const op_a = to_vendor_op(char_to_op(transa[g]));
+            auto const op_b = to_vendor_op(char_to_op(transb[g]));
+            if constexpr (std::is_same_v<T, float>) {
+                gpu_blas_catch(cublasSgemmBatched(get_blas_handle(), op_a, op_b, m[g], n[g], k[g], &alpha[g], dev_a + first, lda[g],
+                                                  dev_b + first, ldb[g], &beta[g], dev_c + first, ldc[g], size[g]));
+            } else {
+                gpu_blas_catch(cublasDgemmBatched(get_blas_handle(), op_a, op_b, m[g], n[g], k[g], &alpha[g], dev_a + first, lda[g],
+                                                  dev_b + first, ldb[g], &beta[g], dev_c + first, ldc[g], size[g]));
+            }
+        }
+        first += static_cast<std::size_t>(size[g]);
+    }
+#    endif
+#else
+    // MPS and mock: one CPU GEMM per product, on the (host-addressable) device pointers.
+    std::size_t i = 0;
+    for (int g = 0; g < group_count; ++g) {
+        for (int j = 0; j < size[g]; ++j, ++i) {
+            // The type's own entry point: gemm<T> is specialized further down this file.
+            if constexpr (std::is_same_v<T, float>) {
+                sgemm(transa[g], transb[g], m[g], n[g], k[g], alpha[g], a[i], lda[g], b[i], ldb[g], beta[g], c[i], ldc[g]);
+            } else {
+                dgemm(transa[g], transb[g], m[g], n[g], k[g], alpha[g], a[i], lda[g], b[i], ldb[g], beta[g], c[i], ldc[g]);
+            }
+        }
+    }
+#endif
+}
+
+} // namespace
+
+template <>
+EINSUMS_EXPORT void gemm_batch_grouped<float>(int group_count, char const *transa, char const *transb, int const *m, int const *n,
+                                              int const *k, float const *alpha, float const *const *a, int const *lda,
+                                              float const *const *b, int const *ldb, float const *beta, float *const *c, int const *ldc,
+                                              int const *size) {
+    gemm_batch_grouped_impl<float>(group_count, transa, transb, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc, size);
+}
+
+template <>
+EINSUMS_EXPORT void gemm_batch_grouped<double>(int group_count, char const *transa, char const *transb, int const *m, int const *n,
+                                               int const *k, double const *alpha, double const *const *a, int const *lda,
+                                               double const *const *b, int const *ldb, double const *beta, double *const *c,
+                                               int const *ldc, int const *size) {
+    gemm_batch_grouped_impl<double>(group_count, transa, transb, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc, size);
 }
 
 // ===========================================================================

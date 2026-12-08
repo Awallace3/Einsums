@@ -24,6 +24,7 @@
 #include <Einsums/ComputeGraph/TensorRank.hpp>
 #include <Einsums/Concepts/TensorConcepts.hpp>
 #include <Einsums/Config/Namespace.hpp>
+#include <Einsums/GPU/Residency.hpp>
 #include <Einsums/Errors/ThrowException.hpp>
 #include <Einsums/LinearAlgebra.hpp>
 #include <Einsums/Profile.hpp>
@@ -88,6 +89,34 @@ void refuse_scratch_operand(Operand const &operand, char const *op) {
     }
 }
 
+/// Brings @p operand's host copy current and marks its device copy (if it has one under the
+/// resident model, gpu::Mirror) stale, because an eager kernel is about to use it on the host.
+///
+/// The eager gate does not know which operands an op writes, so every operand is treated as
+/// written: an input that was device-current is uploaded again by the next device node that reads
+/// it. That costs a transfer, never a wrong answer. One relaxed atomic load when nothing is
+/// resident. A tiled tensor's tiles are tensors of their own and are not walked here yet.
+template <typename Operand>
+void host_own_operand(Operand const &operand) {
+    if constexpr (std::is_pointer_v<Operand>) {
+        if (operand != nullptr) {
+            host_own_operand(*operand);
+        }
+    } else if constexpr (requires { operand.storage(); }) {
+        if (auto const &storage = operand.storage()) {
+            ::einsums::gpu::slot_host_write(storage->mirror);
+        }
+    } else if constexpr (TiledTensorConcept<Operand>) {
+        return;
+    } else if constexpr (std::ranges::range<Operand>) {
+        for (auto const &element : operand) {
+            host_own_operand(element);
+        }
+    } else if constexpr (requires { std::tuple_size<Operand>::value; }) {
+        std::apply([](auto const &...elements) { (host_own_operand(elements), ...); }, operand);
+    }
+}
+
 /// Whether an operation runs now rather than being recorded: true outside a capture, after
 /// refusing any of @p operands that is a graph's intermediate outside that graph's replay.
 ///
@@ -100,6 +129,9 @@ template <typename... Operands>
         return false;
     }
     (refuse_scratch_operand(operands, op), ...);
+    if (::einsums::gpu::detail::live_mirrors.load(std::memory_order_relaxed) != 0) {
+        (host_own_operand(operands), ...);
+    }
     return true;
 }
 
@@ -115,6 +147,9 @@ void reject_if_capturing(char const *message, char const *op, Operands const &..
         EINSUMS_THROW_EXCEPTION(std::logic_error, "{}", message);
     }
     (refuse_scratch_operand(operands, op), ...);
+    if (::einsums::gpu::detail::live_mirrors.load(std::memory_order_relaxed) != 0) {
+        (host_own_operand(operands), ...);
+    }
 }
 
 /// A dense rank-2 copy of @p A, which the returning-form LAPACK wrappers need

@@ -505,7 +505,7 @@ struct GeneralTensor : tensor_base::CoreTensor, design_pats::Lockable<std::recur
         }
         assert(_storage->external == nullptr && "materialize_into(): release() before switching external storage");
         // The external buffer replaces any owned one.
-        _storage->attach_external(ptr, std::move(owner));
+        _storage->attach_external(ptr, std::move(owner), _impl.size());
         _impl.set_data(ptr);
     }
 

@@ -111,25 +111,63 @@ namespace {
     return ok;
 }
 
-/// Resolve the device-visible pointer for one operand. On unified memory the GPU
-/// reads the host tensor's data directly; on a discrete device the data has been
-/// copied into a shadow buffer keyed by tensor id. Shared by every try_gpu_*
-/// helper below, which otherwise repeated this if-constexpr branch per operand.
-[[nodiscard]] inline void *resolve_device_ptr([[maybe_unused]] TensorHandle const &h, [[maybe_unused]] TensorId id,
-                                              [[maybe_unused]] DeviceShadowMap &shadows) {
-    if constexpr (gpu::has_unified_memory) {
-        // The LIVE buffer, not the one registered at capture: a Free and a later Materialize
-        // release and reallocate an eager scratch, and the registration-time pointer then names
-        // freed memory that a replayed GEMM wrote into.
-        return live_host_ptr(h);
-    } else {
-        return shadows.get(id);
+/// Live element count and increment of @p h read as one BLAS vector (every element exactly once,
+/// at a fixed spacing). False for a view with gaps that no single increment describes.
+///
+/// The level-1 paths took the count from TensorHandle::total_bytes with increment 1, which is the
+/// tensor only when it is packed. Views never reached them before the resident model, which
+/// places view-touching nodes, so the shape is now read from the live impl.
+[[nodiscard]] bool live_vector(TensorHandle const &h, int64_t &n, int64_t &inc) {
+    if (!h.has_impl() || h.dtype == packed_gemm::ScalarType::Unknown || h.impl() == nullptr) {
+        return false;
     }
+    bool ok = false;
+    detail::dispatch_scalar_type(h.dtype, [&]<typename T>(T /*tag*/) {
+        auto const *impl = static_cast<::einsums::detail::TensorImpl<T> const *>(h.impl());
+        std::size_t step = 1;
+        if (impl->is_totally_vectorable(&step)) {
+            n   = static_cast<int64_t>(impl->size());
+            inc = static_cast<int64_t>(step == 0 ? 1 : step);
+            ok  = true;
+        }
+    });
+    return ok;
+}
+
+/// Whether @p h is packed column-major (strides 1, d0, d0*d1, ...), with its live dims in @p dims.
+/// Two operands that both pass and have equal dims visit their elements in the same order, which
+/// is what an element-wise BLAS call over raw buffers assumes.
+[[nodiscard]] bool live_packed_colmajor(TensorHandle const &h, std::vector<std::size_t> &dims) {
+    if (!h.has_impl() || h.dtype == packed_gemm::ScalarType::Unknown || h.impl() == nullptr) {
+        return false;
+    }
+    bool ok = false;
+    detail::dispatch_scalar_type(h.dtype, [&]<typename T>(T /*tag*/) {
+        auto const *impl = static_cast<::einsums::detail::TensorImpl<T> const *>(h.impl());
+        auto const &d    = impl->dims();
+        auto const &st   = impl->strides();
+        std::size_t expect = 1;
+        for (std::size_t i = 0; i < d.size(); ++i) {
+            if (d[i] > 1 && st[i] != expect) {
+                return;
+            }
+            expect *= d[i];
+        }
+        dims.assign(d.begin(), d.end());
+        ok = true;
+    });
+    return ok;
+}
+
+/// Resolve the device-visible pointer for one operand through @p operands, which answers it for
+/// whichever device memory model the replay uses (per-graph shadows or resident mirrors).
+[[nodiscard]] inline void *resolve_device_ptr(TensorHandle const &h, TensorId id, DeviceOperands &operands) {
+    return operands.ptr(id, h);
 }
 
 /// Try GEMM dispatch: 2 target indices + 1 link index, rank-2 tensors.
 bool try_gpu_gemm(EinsumDescriptor const &desc, Node const &node, std::unordered_map<TensorId, TensorHandle> const &tensors,
-                  DeviceShadowMap &shadows) {
+                  DeviceOperands &shadows) {
     // Must be a standard GEMM pattern: 2 target indices, 1 link index.
     if (desc.spec.target_indices.size() != 2 || desc.spec.link_indices.size() != 1)
         return false;
@@ -179,12 +217,8 @@ bool try_gpu_gemm(EinsumDescriptor const &desc, Node const &node, std::unordered
     // Must all be the same dtype.
     if (ha.dtype != hb.dtype || ha.dtype != hc.dtype)
         return false;
-
-    void *ptr_a = resolve_device_ptr(ha, a_id, shadows);
-    void *ptr_b = resolve_device_ptr(hb, b_id, shadows);
-    void *ptr_c = resolve_device_ptr(hc, c_id, shadows);
-    if (!ptr_a || !ptr_b || !ptr_c)
-        return false;
+    if (ha.dtype != packed_gemm::ScalarType::Float32 && ha.dtype != packed_gemm::ScalarType::Float64)
+        return false; // complex: no device path here yet
 
     // Determine M, N, K and transpose flags from the contraction pattern.
     // Standard einsum: C[i,j] = A[?,?] * B[?,?] where ? matches indices.
@@ -270,6 +304,14 @@ bool try_gpu_gemm(EinsumDescriptor const &desc, Node const &node, std::unordered
     auto ldb = b_rows;
     auto ldc = c_rows;
 
+    // Resolved only now that the node is taken: under the resident model resolving C marks its
+    // host copy stale, which a declined node would then have to download again.
+    void *ptr_a = resolve_device_ptr(ha, a_id, shadows);
+    void *ptr_b = resolve_device_ptr(hb, b_id, shadows);
+    void *ptr_c = resolve_device_ptr(hc, c_id, shadows);
+    if (!ptr_a || !ptr_b || !ptr_c)
+        return false;
+
     // Dispatch based on dtype.
     if (ha.dtype == packed_gemm::ScalarType::Float32) {
         auto alpha = as<float>(desc.ab_prefactor);
@@ -290,7 +332,7 @@ bool try_gpu_gemm(EinsumDescriptor const &desc, Node const &node, std::unordered
 
 /// Try GEMV dispatch: 1 target index + 1 link index, rank-1 output (vector), rank-2 input (matrix).
 bool try_gpu_gemv(EinsumDescriptor const &desc, Node const &node, std::unordered_map<TensorId, TensorHandle> const &tensors,
-                  DeviceShadowMap &shadows) {
+                  DeviceOperands &shadows) {
     // Must be: y[i] = A[i,k] * x[k] or y[i] = A[k,i] * x[k] (with transpose)
     if (desc.spec.target_indices.size() != 1 || desc.spec.link_indices.size() != 1)
         return false;
@@ -336,11 +378,12 @@ bool try_gpu_gemv(EinsumDescriptor const &desc, Node const &node, std::unordered
     if (ha.dtype != hx.dtype || ha.dtype != hy.dtype)
         return false;
 
-    void *ptr_a = resolve_device_ptr(ha, a_id, shadows);
-    void *ptr_x = resolve_device_ptr(hx, x_id, shadows);
-    void *ptr_y = resolve_device_ptr(hy, y_id, shadows);
+    if (ha.dtype != packed_gemm::ScalarType::Float32 && ha.dtype != packed_gemm::ScalarType::Float64)
+        return false;
 
-    if (!ptr_a || !ptr_x || !ptr_y)
+    // x and y as live BLAS vectors: a strided rank-1 view carries its increment.
+    int64_t x_n = 0, incx = 1, y_n = 0, incy = 1;
+    if (!live_vector(hx, x_n, incx) || !live_vector(hy, y_n, incy))
         return false;
 
     auto const  lists = einsum_index_lists(desc);
@@ -375,17 +418,27 @@ bool try_gpu_gemv(EinsumDescriptor const &desc, Node const &node, std::unordered
         return false;
     }
 
+    // The extents the BLAS call implies must be the operands' live ones.
+    if (x_n != (trans == 'n' ? N : M) || y_n != (trans == 'n' ? M : N))
+        return false;
+
+    void *ptr_a = resolve_device_ptr(ha, a_id, shadows);
+    void *ptr_x = resolve_device_ptr(hx, x_id, shadows);
+    void *ptr_y = resolve_device_ptr(hy, y_id, shadows);
+    if (!ptr_a || !ptr_x || !ptr_y)
+        return false;
+
     if (ha.dtype == packed_gemm::ScalarType::Float32) {
         auto alpha = as<float>(desc.ab_prefactor);
         auto beta  = as<float>(desc.c_prefactor);
-        gpu::blas::gemv<float>(trans, M, N, alpha, static_cast<float const *>(ptr_a), lda, static_cast<float const *>(ptr_x), 1, beta,
-                               static_cast<float *>(ptr_y), 1);
+        gpu::blas::gemv<float>(trans, M, N, alpha, static_cast<float const *>(ptr_a), lda, static_cast<float const *>(ptr_x), incx, beta,
+                               static_cast<float *>(ptr_y), incy);
         return true;
     } else if (ha.dtype == packed_gemm::ScalarType::Float64) {
         auto alpha = as<double>(desc.ab_prefactor);
         auto beta  = as<double>(desc.c_prefactor);
-        gpu::blas::gemv<double>(trans, M, N, alpha, static_cast<double const *>(ptr_a), lda, static_cast<double const *>(ptr_x), 1, beta,
-                                static_cast<double *>(ptr_y), 1);
+        gpu::blas::gemv<double>(trans, M, N, alpha, static_cast<double const *>(ptr_a), lda, static_cast<double const *>(ptr_x), incx,
+                                beta, static_cast<double *>(ptr_y), incy);
         return true;
     }
 
@@ -393,7 +446,7 @@ bool try_gpu_gemv(EinsumDescriptor const &desc, Node const &node, std::unordered
 }
 
 /// Try Scale dispatch: x = alpha * x
-bool try_gpu_scale(Node const &node, std::unordered_map<TensorId, TensorHandle> const &tensors, DeviceShadowMap &shadows) {
+bool try_gpu_scale(Node const &node, std::unordered_map<TensorId, TensorHandle> const &tensors, DeviceOperands &shadows) {
     if (node.kind != OpKind::Scale)
         return false;
 
@@ -411,11 +464,10 @@ bool try_gpu_scale(Node const &node, std::unordered_map<TensorId, TensorHandle> 
 
     auto const &handle = it->second;
 
-    void *ptr = resolve_device_ptr(handle, tid, shadows);
-    if (!ptr)
+    int64_t n = 0, inc = 1;
+    if (!live_vector(handle, n, inc)) {
         return false;
-
-    auto n = static_cast<int64_t>(handle.total_bytes() / handle.element_size);
+    }
 
     // Only the real device kernels are wired up here, so a complex factor
     // declines rather than being projected onto its real part: this path used
@@ -427,21 +479,27 @@ bool try_gpu_scale(Node const &node, std::unordered_map<TensorId, TensorHandle> 
     if (!is_real_valued(factor)) {
         return false;
     }
-    if (handle.dtype == packed_gemm::ScalarType::Float32) {
-        gpu::blas::scal<float>(n, as_real<float>(factor), static_cast<float *>(ptr), 1);
-        return true;
-    } else if (handle.dtype == packed_gemm::ScalarType::Float64) {
-        gpu::blas::scal<double>(n, as_real<double>(factor), static_cast<double *>(ptr), 1);
-        return true;
+    if (handle.dtype != packed_gemm::ScalarType::Float32 && handle.dtype != packed_gemm::ScalarType::Float64) {
+        return false;
     }
-    return false;
+    // Resolved only once the node is known to be taken: under the resident model resolving an
+    // output marks its host copy stale, which a declined node would then have to download.
+    void *ptr = resolve_device_ptr(handle, tid, shadows);
+    if (!ptr)
+        return false;
+    if (handle.dtype == packed_gemm::ScalarType::Float32) {
+        gpu::blas::scal<float>(n, as_real<float>(factor), static_cast<float *>(ptr), inc);
+    } else {
+        gpu::blas::scal<double>(n, as_real<double>(factor), static_cast<double *>(ptr), inc);
+    }
+    return true;
 }
 
 /// Try Axpy/Axpby dispatch: y = alpha * x + beta * y
 ///
 /// The scalars come from the AxpbyDescriptor. A node whose scalars cannot be
 /// read declines and runs its CPU executor rather than guessing.
-bool try_gpu_axpy(Node const &node, std::unordered_map<TensorId, TensorHandle> const &tensors, DeviceShadowMap &shadows) {
+bool try_gpu_axpy(Node const &node, std::unordered_map<TensorId, TensorHandle> const &tensors, DeviceOperands &shadows) {
     if (node.kind != OpKind::Axpby)
         return false;
 
@@ -462,13 +520,18 @@ bool try_gpu_axpy(Node const &node, std::unordered_map<TensorId, TensorHandle> c
 
     if (hx.dtype != hy.dtype)
         return false;
-
-    void *ptr_x = resolve_device_ptr(hx, x_id, shadows);
-    void *ptr_y = resolve_device_ptr(hy, y_id, shadows);
-    if (!ptr_x || !ptr_y)
+    if (hx.dtype != packed_gemm::ScalarType::Float32 && hx.dtype != packed_gemm::ScalarType::Float64)
         return false;
 
-    auto n = static_cast<int64_t>(hy.total_bytes() / hy.element_size);
+    // Both packed column-major with one shape, so element i of x pairs with element i of y.
+    std::vector<std::size_t> x_dims, y_dims;
+    if (!live_packed_colmajor(hx, x_dims) || !live_packed_colmajor(hy, y_dims) || x_dims != y_dims) {
+        return false;
+    }
+    int64_t n = 1;
+    for (std::size_t const d : y_dims) {
+        n *= static_cast<int64_t>(d);
+    }
 
     // Read the live scalars. Prefer the shared params over the descriptor
     // snapshot: a pass that folded a scale into this node wrote them there, and
@@ -488,6 +551,11 @@ bool try_gpu_axpy(Node const &node, std::unordered_map<TensorId, TensorHandle> c
     double const alpha = as<double>(alpha_pf);
     double const beta  = as<double>(beta_pf);
 
+    void *ptr_x = resolve_device_ptr(hx, x_id, shadows);
+    void *ptr_y = resolve_device_ptr(hy, y_id, shadows);
+    if (!ptr_x || !ptr_y)
+        return false;
+
     // y = alpha*x + beta*y. beta == 1 is the axpy fast path; otherwise scale the
     // destination first. beta == 0 is handled by the same scal (y := 0) and then
     // the axpy, which is exact.
@@ -500,12 +568,10 @@ bool try_gpu_axpy(Node const &node, std::unordered_map<TensorId, TensorHandle> c
 
     if (hx.dtype == packed_gemm::ScalarType::Float32) {
         apply(float{});
-        return true;
-    } else if (hx.dtype == packed_gemm::ScalarType::Float64) {
+    } else {
         apply(double{});
-        return true;
     }
-    return false;
+    return true;
 }
 
 /// Issue @p plan as one strided-batched GEMM over device pointers, in the einsum's operand order;
@@ -525,7 +591,7 @@ void run_gpu_strided_batched(detail::StridedBatchPlan const &plan, T alpha, T be
 /// lists, prefactors and conjugation flags; a conjugated or antisymmetrized contraction has no
 /// gemm_batch form.
 bool try_gpu_strided_einsum(EinsumDescriptor const &desc, Node const &node, std::unordered_map<TensorId, TensorHandle> const &tensors,
-                            DeviceShadowMap &shadows) {
+                            DeviceOperands &shadows) {
     auto const lists = einsum_index_lists(desc);
     if (desc.conj_a || desc.conj_b || !lists.operators.empty() || node.inputs.size() < 2 || node.outputs.empty()) {
         return false;
@@ -535,13 +601,6 @@ bool try_gpu_strided_einsum(EinsumDescriptor const &desc, Node const &node, std:
     auto const c_it = tensors.find(node.outputs[0]);
     if (a_it == tensors.end() || b_it == tensors.end() || c_it == tensors.end() || !a_it->second.has_impl() || !b_it->second.has_impl() ||
         !c_it->second.has_impl() || a_it->second.dtype != c_it->second.dtype || b_it->second.dtype != c_it->second.dtype) {
-        return false;
-    }
-
-    void *ptr_a = resolve_device_ptr(a_it->second, node.inputs[0], shadows);
-    void *ptr_b = resolve_device_ptr(b_it->second, node.inputs[1], shadows);
-    void *ptr_c = resolve_device_ptr(c_it->second, node.outputs[0], shadows);
-    if (!ptr_a || !ptr_b || !ptr_c) {
         return false;
     }
 
@@ -558,6 +617,13 @@ bool try_gpu_strided_einsum(EinsumDescriptor const &desc, Node const &node, std:
         if (!plan) {
             return;
         }
+        // Resolved only once the plan exists, so a declined node never marks C device-written.
+        void *ptr_a = resolve_device_ptr(a_it->second, node.inputs[0], shadows);
+        void *ptr_b = resolve_device_ptr(b_it->second, node.inputs[1], shadows);
+        void *ptr_c = resolve_device_ptr(c_it->second, node.outputs[0], shadows);
+        if (!ptr_a || !ptr_b || !ptr_c) {
+            return;
+        }
         run_gpu_strided_batched<T>(*plan, as<T>(desc.ab_prefactor), as<T>(desc.c_prefactor), ptr_a, ptr_b, ptr_c);
         dispatched = true;
     });
@@ -566,8 +632,24 @@ bool try_gpu_strided_einsum(EinsumDescriptor const &desc, Node const &node, std:
 
 } // namespace
 
-/// Top-level GPU BLAS dispatcher: tries GEMM, GEMV, Scale, Axpy, BatchedGemm.
+void *ShadowOperands::ptr([[maybe_unused]] TensorId id, [[maybe_unused]] TensorHandle const &h) {
+    if constexpr (gpu::has_unified_memory) {
+        // The LIVE buffer, not the one registered at capture: a Free and a later Materialize
+        // release and reallocate an eager scratch, and the registration-time pointer then names
+        // freed memory that a replayed GEMM wrote into.
+        return live_host_ptr(h);
+    } else {
+        return _shadows.get(id);
+    }
+}
+
 bool try_gpu_blas_dispatch(Node const &node, std::unordered_map<TensorId, TensorHandle> const &tensors, DeviceShadowMap &shadows) {
+    ShadowOperands operands(shadows);
+    return try_gpu_blas_dispatch(node, tensors, operands);
+}
+
+/// Top-level GPU BLAS dispatcher: tries GEMM, GEMV, Scale, Axpy, BatchedGemm.
+bool try_gpu_blas_dispatch(Node const &node, std::unordered_map<TensorId, TensorHandle> const &tensors, DeviceOperands &shadows) {
     // Einsum operations: try GEMM, then GEMV, then a strided batch of GEMMs.
     if (auto const *desc = node.op_data.get_if<EinsumDescriptor>()) {
         if (try_gpu_gemm(*desc, node, tensors, shadows))

@@ -69,6 +69,26 @@ EINSUMS_EXPORT void gemm_strided_batched(char transa, char transb, int64_t m, in
                                          int64_t stride_c, int64_t batch_count);
 
 // ===========================================================================
+// Grouped batched GEMM: several groups of GEMMs, each group one shape, in one call.
+// ===========================================================================
+
+/**
+ * @brief Run @p group_count groups of GEMMs on device operands as one batch.
+ *
+ * Group g holds @p size[g] products of one shape: C_i = alpha[g] op(A_i) op(B_i) + beta[g] C_i
+ * with op(A_i) m[g] x k[g], column-major, leading dimensions lda[g], ldb[g], ldc[g]. The
+ * per-group arrays have @p group_count entries; @p a, @p b and @p c are HOST arrays of DEVICE
+ * pointers, one per product, flattened in group order (group 0's members first).
+ *
+ * CUDA: one cublas<t>gemmGroupedBatched launch (cuBLAS 12.5+; a gemmBatched per group before).
+ * Elsewhere: one CPU gemm per product. Real types only; cuBLAS has no complex grouped form.
+ */
+template <typename T>
+EINSUMS_EXPORT void gemm_batch_grouped(int group_count, char const *transa, char const *transb, int const *m, int const *n, int const *k,
+                                       T const *alpha, T const *const *a, int const *lda, T const *const *b, int const *ldb, T const *beta,
+                                       T *const *c, int const *ldc, int const *size);
+
+// ===========================================================================
 // Standard precision GEMV: matches CPU BLAS signatures.
 // ===========================================================================
 

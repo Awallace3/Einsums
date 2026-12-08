@@ -18,6 +18,7 @@
 #include <Einsums/Profile.hpp>
 
 #include <cstddef>
+#include <mutex>
 #include <optional>
 #include <unordered_map>
 #include <utility>
@@ -125,6 +126,15 @@ class EINSUMS_EXPORT NodeRunner {
     /// Make @p id current on the host, copying it down when only its device copy is.
     void host_current(TensorId id);
 
+    /// Run @p node under the resident model (option::GpuResidency): on the device when a kernel
+    /// takes it, against its operands' resident mirrors, else on the host after bringing each
+    /// operand's host copy current. Returns whether a device kernel ran it.
+    bool run_resident(Node const &node);
+
+    /// Bring @p id's host copy current under the resident model, and mark its device copy stale
+    /// when @p write.
+    void resident_host_touch(TensorId id, bool write) const;
+
     /// The part of @ref finish that copies device-only results back to the host.
     void flush_device();
 
@@ -169,6 +179,17 @@ class EINSUMS_EXPORT NodeRunner {
     /// device. Copying the host side up on that basis would clobber the producer's
     /// result.
     detail::DeviceCoherence _coherence;
+
+    /// Whether this replay runs under the resident model (option::GpuResidency): device copies are
+    /// gpu::Mirror objects on the operands' storage, outliving the replay, and the shadow, coherence
+    /// and placement machinery below stays idle.
+    bool _resident{false};
+
+    /// Serializes the nodes of a resident replay. Coherence is tracked per allocation, so a host
+    /// node on one view running beside a device node on another view of the same storage could lose
+    /// the device node's write; the host threads only enqueue device work, so one at a time costs
+    /// little.
+    std::mutex _resident_serial;
 
     /// Whether this replay places work on a separate device at all: the coherence record and the
     /// two members below are filled only when it does.

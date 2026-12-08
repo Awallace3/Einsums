@@ -752,6 +752,18 @@
   body: |
     Keep every node on the host, making the GPU placement pass a no-op.
 
+"einsums:gpu:residency":
+  added: "2.0.0"
+  body: |
+    Keep the tensors that device nodes touch on the device between nodes, replays and graphs.
+
+    Each tensor's storage gets one device copy, shared by every view of it, that lives until the
+    storage is freed or reallocated. A node with a device kernel runs against those copies, and the
+    next replay - or another graph over the same tensors - finds its data already there. Anything
+    that reads or writes the storage on the host first brings the host copy up to date: a host
+    node, an eager call, or exporting the tensor to numpy (which, being writable, also marks the
+    device copy stale). Off by default.
+
 "einsums:hardware:profile":
   added: "2.0.0"
   body: |

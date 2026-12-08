@@ -25,6 +25,7 @@
 
 #include <any>
 #include <array>
+#include <concepts>
 #include <cstddef>
 #include <cstdlib>
 #include <functional>
@@ -282,6 +283,9 @@ struct TensorOps {
     void (*release)(void *object){nullptr};
     /// The tensor's own storage block. Set only for owning types with a releasable block.
     einsums::detail::StorageBase *(*storage)(void *object){nullptr};
+    /// The storage block the tensor's elements live in, its own or, for a view, the one it views:
+    /// what a device mirror hangs on. Set for every type that names one; null when it has none.
+    einsums::detail::StorageBase *(*backing_storage)(void *object){nullptr};
     /// Materialize, then zero.
     void (*fill_zero)(void *object){nullptr};
     /// Materialize, then fill uniformly on ``[-1, 1)`` through ``std::rand``, which is what every
@@ -333,6 +337,11 @@ consteval TensorOps make_tensor_ops() {
         if constexpr (requires(Clean &t) { t.storage().get(); }) {
             ops.storage = [](void *object) -> einsums::detail::StorageBase * { return static_cast<Clean *>(object)->storage().get(); };
         }
+    }
+    if constexpr (requires(Clean &t) {
+                      { t.storage().get() } -> std::convertible_to<einsums::detail::StorageBase *>;
+                  }) {
+        ops.backing_storage = [](void *object) -> einsums::detail::StorageBase * { return static_cast<Clean *>(object)->storage().get(); };
     }
     if constexpr (requires(Clean &t) {
                       t.materialize();

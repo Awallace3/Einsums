@@ -41,6 +41,35 @@ EINSUMS_NAMESPACE_BEGIN(compute_graph::gpu_dispatch)
 
 /// Try to dispatch a GPU node via gpu::blas (GEMM or GEMV).
 /// Returns true if dispatched, false if not applicable (caller should use CPU fallback).
+/**
+ * @brief Answers "where on the device is this operand" for a device kernel.
+ *
+ * Asked only once the kernel has decided it can run the node, so an implementation may do the
+ * work that makes the pointer valid (an upload, a coherence update) when asked. Returns null when
+ * the operand has no device storage, and the kernel then declines.
+ */
+class DeviceOperands {
+  public:
+    DeviceOperands()                                  = default;
+    DeviceOperands(DeviceOperands const &)            = delete;
+    DeviceOperands &operator=(DeviceOperands const &) = delete;
+    virtual ~DeviceOperands()                         = default;
+
+    [[nodiscard]] virtual void *ptr(TensorId id, TensorHandle const &h) = 0;
+};
+
+/// The per-replay shadow model: an operand's device copy is its shadow, keyed by tensor id; on
+/// unified memory, the live host buffer itself.
+class ShadowOperands final : public DeviceOperands {
+  public:
+    explicit ShadowOperands(DeviceShadowMap &shadows) : _shadows(shadows) {}
+    [[nodiscard]] void *ptr(TensorId id, TensorHandle const &h) override;
+
+  private:
+    DeviceShadowMap &_shadows;
+};
+
+bool try_gpu_blas_dispatch(Node const &node, std::unordered_map<TensorId, TensorHandle> const &tensors, DeviceOperands &operands);
 bool try_gpu_blas_dispatch(Node const &node, std::unordered_map<TensorId, TensorHandle> const &tensors, DeviceShadowMap &shadows);
 
 EINSUMS_NAMESPACE_END(compute_graph::gpu_dispatch)

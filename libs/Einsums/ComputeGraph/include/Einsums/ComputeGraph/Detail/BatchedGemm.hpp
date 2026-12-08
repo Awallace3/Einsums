@@ -6,6 +6,7 @@
 #pragma once
 
 #include <Einsums/BLAS.hpp>
+#include <Einsums/ComputeGraph/Detail/ResidentOffer.hpp>
 #include <Einsums/ComputeGraph/Detail/ScalarDispatch.hpp>
 #include <Einsums/ComputeGraph/ExecutorBuilder.hpp>
 #include <Einsums/ComputeGraphTypes/Descriptors.hpp>
@@ -14,6 +15,7 @@
 #include <complex>
 #include <cstddef>
 #include <functional>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -85,6 +87,15 @@ struct BatchedGemmOperand {
 using BatchedGemmOperands = std::vector<BatchedGemmOperand>;
 
 /**
+ * @brief The uniform batch's resident device path: one group of @p count products, from HOST
+ *        member pointers translated through their mirrors. False, having changed nothing, when a
+ *        member lies outside a live mirror. Instantiated for float and double.
+ */
+template <typename T>
+EINSUMS_EXPORT bool resident_gemm_batch(char transa, char transb, int m, int n, int k, T alpha, T const *const *a, int lda,
+                                        T const *const *b, int ldb, T beta, T *const *c, int ldc, int count);
+
+/**
  * @brief Resolve every member's pointer and issue the batch, in one pass.
  *
  * Each member's pointer is three dependent loads - slot, tensor, impl - over
@@ -119,6 +130,9 @@ template <typename T, typename Alpha>
 void extract_and_run(BatchedGemmDescriptor const &d, BatchedGemmOperands const &a_ops, BatchedGemmOperands const &b_ops,
                      BatchedGemmOperands const &c_ops, Alpha alpha, Alpha beta) {
     if (d.batch_count <= 0) {
+        if (ResidentOffer *offer = current_resident_offer()) {
+            offer->accept(); // nothing to compute, nothing touched
+        }
         return;
     }
 
@@ -138,6 +152,18 @@ void extract_and_run(BatchedGemmDescriptor const &d, BatchedGemmOperands const &
     int const lda = a_ops[0].leading_dim<T>();
     int const ldb = b_ops[0].leading_dim<T>();
     int const ldc = c_ops[0].leading_dim<T>();
+
+    // Under the resident model the runner offers this node the device (see ResidentOffer).
+    if (ResidentOffer *offer = current_resident_offer()) {
+        if constexpr ((std::is_same_v<T, float> || std::is_same_v<T, double>) && std::is_same_v<Alpha, T>) {
+            if (resident_gemm_batch<T>(d.trans_a, d.trans_b, d.m, d.n, d.k, alpha, a_arr.data(), lda, b_arr.data(), ldb, beta, c_arr.data(),
+                                       ldc, d.batch_count)) {
+                offer->accept();
+                return;
+            }
+        }
+        offer->decline();
+    }
 
     blas::gemm_batch<T>(d.trans_a, d.trans_b, d.m, d.n, d.k, alpha, a_arr.data(), lda, b_arr.data(), ldb, beta, c_arr.data(), ldc,
                         d.batch_count);

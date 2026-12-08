@@ -17,6 +17,10 @@
 #include <utility>
 #include <vector>
 
+EINSUMS_NAMESPACE_BEGIN(gpu)
+class Mirror;
+EINSUMS_NAMESPACE_END(gpu)
+
 EINSUMS_NAMESPACE_BEGIN(detail)
 
 /**
@@ -67,7 +71,12 @@ struct ScratchLease {
 
 struct StorageBase {
     void  *base{nullptr}; ///< Current start of the buffer, or null when unallocated.
+    size_t bytes{0};      ///< Bytes at @ref base; zero when unallocated.
     size_t generation{0}; ///< Incremented on every relocation of @ref base.
+    /// The buffer's device copy while it is resident on a GPU (see gpu::Mirror), shared by every
+    /// view of the storage. Dropped whenever @ref base changes, so it never outlives the host
+    /// buffer it mirrors. Created and read through gpu::ensure_mirror / gpu::find_mirror.
+    std::shared_ptr<gpu::Mirror> mirror;
     /// Set by the graph that holds the tensor as an intermediate; null for a tensor whose values
     /// are its holder's to read at any time.
     std::shared_ptr<ScratchLease const> scratch;
@@ -98,6 +107,9 @@ struct StorageBlock final : StorageBase {
     /// Keepalive for @ref external (a pool carve, freed when dropped); null for a raw attach.
     std::shared_ptr<void const> external_owner{};
 
+    /// Bytes at @ref external, as the attaching tensor sized it.
+    size_t external_bytes{0};
+
     StorageBlock()                                = default;
     StorageBlock(StorageBlock const &)            = delete;
     StorageBlock &operator=(StorageBlock const &) = delete;
@@ -124,7 +136,11 @@ struct StorageBlock final : StorageBase {
     /// Republish the live pointer and count the relocation. Call after any
     /// change to @ref owned or @ref external.
     void refresh() noexcept {
-        base = external != nullptr ? static_cast<void *>(external) : static_cast<void *>(owned.data());
+        // The device copy mirrors the buffer being replaced (or a value being overwritten), so it
+        // goes before the new buffer is published.
+        mirror.reset();
+        base  = external != nullptr ? static_cast<void *>(external) : static_cast<void *>(owned.data());
+        bytes = external != nullptr ? external_bytes : owned.size() * sizeof(T);
         ++generation;
     }
 
@@ -162,7 +178,8 @@ struct StorageBlock final : StorageBase {
         } else {
             owned = src;
         }
-        external = nullptr;
+        external       = nullptr;
+        external_bytes = 0;
         external_owner.reset();
         note_alloc();
         refresh();
@@ -173,8 +190,9 @@ struct StorageBlock final : StorageBase {
     /// allocation track keeps the zone that made it.
     void adopt_owned(Vector &&src) {
         note_free();
-        owned    = std::move(src);
-        external = nullptr;
+        owned          = std::move(src);
+        external       = nullptr;
+        external_bytes = 0;
         external_owner.reset();
         refresh();
     }
@@ -182,21 +200,24 @@ struct StorageBlock final : StorageBase {
     /// Stop pointing at external storage, without touching the owned buffer.
     /// Dropping the keepalive here is what returns a pooled carve to its pool.
     void detach_external() {
-        external = nullptr;
+        mirror.reset(); // before the carve can be recycled at the same address
+        external       = nullptr;
+        external_bytes = 0;
         external_owner.reset();
     }
 
     /// Attach caller-owned storage, dropping any self-allocated buffer.
-    void attach_external(T *ptr) { attach_external(ptr, nullptr); }
+    void attach_external(T *ptr, size_t elems) { attach_external(ptr, nullptr, elems); }
 
-    /// Attach caller-owned storage along with a keepalive token for it.
-    void attach_external(T *ptr, std::shared_ptr<void const> owner) {
+    /// Attach caller-owned storage of @p elems elements along with a keepalive token for it.
+    void attach_external(T *ptr, std::shared_ptr<void const> owner, size_t elems) {
         if (!owned.empty()) {
             note_free();
             owned.clear();
             owned.shrink_to_fit();
         }
         external       = ptr;
+        external_bytes = elems * sizeof(T);
         external_owner = std::move(owner);
         refresh();
     }
@@ -208,7 +229,8 @@ struct StorageBlock final : StorageBase {
             owned.clear();
             owned.shrink_to_fit();
         }
-        external = nullptr;
+        external       = nullptr;
+        external_bytes = 0;
         // Dropping the keepalive last: for pooled storage this is the free, so
         // the pointer must already be unpublished when it runs.
         external_owner.reset();

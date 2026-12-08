@@ -49,6 +49,7 @@ set(ComputeGraphHeaders
     Einsums/ComputeGraph/Detail/BackedWrites.hpp
     Einsums/ComputeGraph/Detail/RunContext.hpp
     Einsums/ComputeGraph/Detail/GroupedBatchedGemm.hpp
+    Einsums/ComputeGraph/Detail/ResidentOffer.hpp
     Einsums/ComputeGraph/Detail/MaintainedViews.hpp
     Einsums/ComputeGraph/Detail/NodeList.hpp
     Einsums/ComputeGraph/Detail/OperandOverlap.hpp

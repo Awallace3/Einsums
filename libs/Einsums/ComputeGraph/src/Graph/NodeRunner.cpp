@@ -9,6 +9,7 @@
 /// Per node, the GPU is offered the work first through `GpuDispatch.hpp` and the
 /// CPU closure runs whenever it declines.
 
+#include <Einsums/ComputeGraph/Detail/ResidentOffer.hpp>
 #include <Einsums/ComputeGraph/Graph.hpp>
 #include <Einsums/ComputeGraph/Node.hpp>
 #include <Einsums/ComputeGraph/NodeRunner.hpp>
@@ -16,6 +17,7 @@
 #include <Einsums/ComputeGraph/PlacementPolicy.hpp>
 #include <Einsums/Config/Namespace.hpp>
 #include <Einsums/Errors/ThrowException.hpp>
+#include <Einsums/GPU/Residency.hpp>
 #include <Einsums/GPU/Runtime.hpp>
 #include <Einsums/Logging.hpp>
 #include <Einsums/Profile/Profile.hpp>
@@ -96,6 +98,69 @@ bool download(TensorHandle const *handle, void const *shadow, std::size_t bytes,
     return true;
 }
 
+/// The storage block behind @p handle, or null when it has none a mirror could sit on.
+einsums::detail::StorageBase *storage_of(TensorHandle const &handle) {
+    if (handle.ops == nullptr || handle.ops->backing_storage == nullptr) {
+        return nullptr;
+    }
+    void *object = handle.live_ptr();
+    if (object == nullptr) {
+        return nullptr;
+    }
+    einsums::detail::StorageBase *storage = handle.ops->backing_storage(object);
+    if (storage == nullptr || storage->base == nullptr || storage->bytes == 0) {
+        return nullptr;
+    }
+    return storage;
+}
+
+/// Device operands under the resident model: each operand's storage gets a gpu::Mirror (once, for
+/// the life of the storage), an input's mirror is made current for reading and an output's for
+/// writing, and the operand's device address is its host address translated into the mirror.
+class ResidentOperands final : public gpu_dispatch::DeviceOperands {
+  public:
+    explicit ResidentOperands(Node const &node) : _node(node) {}
+
+    [[nodiscard]] void *ptr(TensorId id, TensorHandle const &h) override {
+        void *host = gpu_dispatch::live_host_ptr(h);
+        if (host == nullptr) {
+            return nullptr;
+        }
+        einsums::detail::StorageBase *storage = storage_of(h);
+        if (storage == nullptr) {
+            return nullptr;
+        }
+        auto mirror = gpu::ensure_mirror(storage->mirror, storage->base, storage->bytes);
+        if (!mirror->contains(host)) {
+            return nullptr;
+        }
+        bool const writes = std::ranges::find(_node.outputs, id) != _node.outputs.end();
+        if (writes) {
+            (void)mirror->for_device_write(false);
+        } else {
+            (void)mirror->for_device_read();
+        }
+        void *device = mirror->translate(host);
+        _held.push_back(std::move(mirror));
+        return device;
+    }
+
+  private:
+    Node const                          &_node;
+    std::vector<std::shared_ptr<gpu::Mirror>> _held; ///< Kept alive until the kernel is queued.
+};
+
+/// Whether @p node's executor answers a detail::ResidentOffer: a kind every producer of which
+/// builds its executor from the one offer-aware builder, and not a node folded to a no-op.
+///
+/// GroupedBatchedGemm: capture (plain and blocked; the blocked form records its executor as a
+/// custom one, since its offsets are not on the node), build_executor and TensorExpr all use
+/// detail::make_grouped_batched_gemm_executor. BatchedGemm: capture and the GEMMBatching pass
+/// both use detail::make_batched_gemm_executor.
+bool executor_takes_offer(Node const &node) noexcept {
+    return (node.kind == OpKind::GroupedBatchedGemm || node.kind == OpKind::BatchedGemm) && node.execute && !node.folded;
+}
+
 /// The executor running the node in progress on this thread, or null outside any node.
 thread_local Executor *t_enclosing_executor = nullptr;
 
@@ -156,6 +221,11 @@ NodeRunner::NodeRunner(Graph &graph, Executor &executor, bool recording)
     // assign() reuses the slots' storage, so a replay of an unchanged graph allocates nothing.
     RunnerAccess::replay(_graph)._run_slots.assign(_graph.nodes().size(), detail::NodeRunSlot{});
     RunnerAccess::replay(_graph)._transfers.reset();
+    _resident = config::get(option::GpuResidency) && !config::get(option::GpuDisable);
+    if (_resident) {
+        // Device copies live on the operands' storage, not in this replay: nothing to set up.
+        return;
+    }
     _asks = !_policy->follows_plan();
     if (_asks) {
         prepare_choices();
@@ -539,6 +609,88 @@ void NodeRunner::open_zone(std::optional<waggle::ScopedZone> &zone, std::size_t 
     }
 }
 
+void NodeRunner::resident_host_touch(TensorId id, bool write) const {
+    if (gpu::detail::live_mirrors.load(std::memory_order_relaxed) == 0) {
+        return;
+    }
+    TensorHandle const *handle = _graph.find_tensor(id);
+    if (handle == nullptr) {
+        return;
+    }
+    if (einsums::detail::StorageBase *storage = storage_of(*handle)) {
+        write ? gpu::slot_host_write(storage->mirror) : gpu::slot_host_read(storage->mirror);
+    } else if (void *host = gpu_dispatch::live_host_ptr(*handle)) {
+        write ? gpu::host_write(host, handle->total_bytes()) : gpu::host_read(host, handle->total_bytes());
+    }
+}
+
+bool NodeRunner::run_resident(Node const &node) {
+    if (!is_control_flow(node.kind)) {
+        ResidentOperands operands(node);
+        try {
+            if (gpu_dispatch::try_gpu_blas_dispatch(node, _graph.tensors_map(), operands)) {
+                waggle::annotate("gpu_dispatch", "resident");
+                return true;
+            }
+        } catch (std::exception const &e) {
+            EINSUMS_LOG_WARN("resident device dispatch failed for node {} ({}): {}", node.id, node.label, e.what());
+        }
+    }
+
+    // A node whose executor alone knows its operands is offered the device and answers itself.
+    if (executor_takes_offer(node)) {
+        for (auto const *ids : {&node.inputs, &node.outputs}) {
+            for (TensorId const id : *ids) {
+                if (TensorHandle const *handle = _graph.find_tensor(id)) {
+                    if (einsums::detail::StorageBase *storage = storage_of(*handle)) {
+                        (void)gpu::ensure_mirror(storage->mirror, storage->base, storage->bytes);
+                    }
+                }
+            }
+        }
+        detail::ResidentOffer offer([&] {
+            for (TensorId const id : node.inputs) {
+                resident_host_touch(id, false);
+            }
+            for (TensorId const id : node.outputs) {
+                resident_host_touch(id, true);
+            }
+        });
+        {
+            detail::ResidentOfferScope const scope(offer);
+            node.execute();
+        }
+        if (!offer.answered()) {
+            EINSUMS_LOG_WARN("node {} ({}) was offered the device and never answered; its host operands may have been stale", node.id,
+                             node.label);
+        }
+        if (offer.taken()) {
+            waggle::annotate("gpu_dispatch", "resident");
+        }
+        return offer.taken();
+    }
+
+    // On the host. A loop, conditional or setup node replays its body through a runner of its
+    // own, which keeps the body's operands coherent node by node, so it needs nothing here.
+    if (!is_control_flow(node.kind)) {
+        for (TensorId const id : node.inputs) {
+            resident_host_touch(id, false);
+        }
+        for (TensorId const id : node.outputs) {
+            resident_host_touch(id, true);
+        }
+    }
+    if (node.execute) {
+        node.execute();
+    } else if (node.async_start && node.async_finish) {
+        node.async_start();
+        node.async_finish();
+    } else {
+        EINSUMS_LOG_WARN("Node {} ({}) has no executor!", node.id, node.label);
+    }
+    return false;
+}
+
 bool NodeRunner::is_async(std::size_t idx) const {
     Node const &node = _graph.nodes()[idx];
     return node.async_start && node.async_finish;
@@ -551,6 +703,14 @@ void NodeRunner::start_async(std::size_t idx) {
     // The two halves are separate calls, possibly on two threads: the observer hears the node
     // begin here and end where finish_async completes.
     detail::notify_node(*RunnerAccess::replay(_graph)._run_context, EventKind::NodeStart, _graph, node, 0.0);
+    if (_resident) {
+        for (TensorId const id : node.inputs) {
+            resident_host_touch(id, false);
+        }
+        for (TensorId const id : node.outputs) {
+            resident_host_touch(id, true);
+        }
+    }
     if (_device_work) {
         for (auto const *ids : {&node.inputs, &node.outputs}) {
             for (TensorId const id : *ids) {
@@ -596,7 +756,14 @@ void NodeRunner::run(std::size_t idx, unsigned width) {
 
     bool device_kernel = false; // whether a device kernel ran the node, for Graph::ran_on_device
 
-    if (node.kind == OpKind::HostToDevice) {
+    if (_resident) {
+        // Transfer nodes are the shadow model's coherence requests; mirrors keep themselves
+        // coherent, so they have nothing to do here.
+        if (!is_transfer(node)) {
+            std::scoped_lock const serial(_resident_serial);
+            device_kernel = run_resident(node);
+        }
+    } else if (node.kind == OpKind::HostToDevice) {
         // H2D transfer. On unified memory there is nothing to copy: the GPU reads host memory.
         if constexpr (!gpu::has_unified_memory) {
             if (auto const *tdesc = node.op_data.get_if<TransferDescriptor>(); tdesc != nullptr && _device_work) {

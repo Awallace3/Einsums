@@ -17,6 +17,7 @@ set(GPUHeaders
     Einsums/GPU/BLAS.hpp
     Einsums/GPU/Solver.hpp
     Einsums/GPU/DeviceVector.hpp
+    Einsums/GPU/Residency.hpp
     Einsums/GPU/MPSBackend.hpp
 )
 
@@ -25,6 +26,7 @@ set(GPUSources
     Stream.cpp
     BLAS.cpp
     Solver.cpp
+    Residency.cpp
 )
 
 # Vendor-specific dependencies and MPS Objective-C++ sources
