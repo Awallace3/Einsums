@@ -34,6 +34,7 @@ def main():
     parser.add_argument("--threads", type=int, default=8)
     parser.add_argument("--in-core-gib", type=float, default=300.0)
     parser.add_argument("--top", type=int, default=60)
+    parser.add_argument("--profile", action="store_true", help="also cProfile the port; writes <out>.prof and a top-60 table")
     args = parser.parse_args()
 
     import psi4
@@ -69,7 +70,20 @@ def main():
     out.parent.mkdir(parents=True, exist_ok=True)
     t0 = time.perf_counter()
     _, wfn, t_scf = bench.run_scf(psi4, geom, basis, mem, args.threads, out.with_suffix(".psi4.out"), cuest=False)
-    result = bench.arm_einsums(psi4, wfn, method, args.threads, args.in_core_gib, integrals="dense")
+    if args.profile:
+        import cProfile
+        import io
+        import pstats
+
+        prof = cProfile.Profile()
+        result = prof.runcall(bench.arm_einsums, psi4, wfn, method, args.threads, args.in_core_gib, integrals="dense")
+        prof.dump_stats(str(out.with_suffix(".prof")))
+        for order in ("cumulative", "tottime"):
+            buf = io.StringIO()
+            pstats.Stats(prof, stream=buf).sort_stats(order).print_stats(60)
+            out.with_suffix(f".{order}.txt").write_text(buf.getvalue())
+    else:
+        result = bench.arm_einsums(psi4, wfn, method, args.threads, args.in_core_gib, integrals="dense")
     wall = time.perf_counter() - t0
 
     kinds = sorted(((k, v[0], v[1]) for k, v in by_kind.items()), key=lambda r: -r[1])
