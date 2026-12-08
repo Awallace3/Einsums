@@ -35,6 +35,9 @@ def main():
     parser.add_argument("--in-core-gib", type=float, default=300.0)
     parser.add_argument("--top", type=int, default=60)
     parser.add_argument("--profile", action="store_true", help="also cProfile the port; writes <out>.prof and a top-60 table")
+    parser.add_argument("--sample", action="store_true",
+                        help="sample the main thread's Python stack every 5 ms; writes <out>.samples.txt. Time inside a "
+                             "C++ call is charged to the Python line that made it, which cProfile does not reliably do here")
     args = parser.parse_args()
 
     import psi4
@@ -70,6 +73,38 @@ def main():
     out.parent.mkdir(parents=True, exist_ok=True)
     t0 = time.perf_counter()
     _, wfn, t_scf = bench.run_scf(psi4, geom, basis, mem, args.threads, out.with_suffix(".psi4.out"), cuest=False)
+    sampler = None
+    if args.sample:
+        import threading
+        import traceback
+
+        main_id = threading.get_ident()
+        own = defaultdict(int)    # innermost port frame -> samples
+        chain = defaultdict(int)  # every port frame on the stack (inclusive) -> samples
+        stop = threading.Event()
+
+        def sample():
+            while not stop.wait(0.005):
+                frame = sys._current_frames().get(main_id)
+                if frame is None:
+                    continue
+                seen, innermost = set(), None
+                for fs in traceback.extract_stack(frame)[::-1]:
+                    if "/dlpno/" not in fs.filename or "census_nodes" in fs.filename:
+                        continue
+                    key = f"{Path(fs.filename).name}:{fs.lineno} {fs.name}"
+                    if innermost is None:
+                        innermost = key
+                    fn = f"{Path(fs.filename).name}:{fs.name}"
+                    if fn not in seen:
+                        seen.add(fn)
+                        chain[fn] += 1
+                if innermost is not None:
+                    own[innermost] += 1
+
+        sampler = threading.Thread(target=sample, daemon=True)
+        sampler.start()
+
     if args.profile:
         import cProfile
         import io
@@ -85,6 +120,13 @@ def main():
     else:
         result = bench.arm_einsums(psi4, wfn, method, args.threads, args.in_core_gib, integrals="dense")
     wall = time.perf_counter() - t0
+    if sampler is not None:
+        stop.set()
+        sampler.join()
+        lines = ["# 5 ms samples of the main thread. own = innermost port line; inclusive = port function on stack"]
+        lines += ["## own (line)"] + [f"{n * 0.005:9.2f} s  {k}" for k, n in sorted(own.items(), key=lambda kv: -kv[1])[:70]]
+        lines += ["## inclusive (function)"] + [f"{n * 0.005:9.2f} s  {k}" for k, n in sorted(chain.items(), key=lambda kv: -kv[1])[:70]]
+        out.with_suffix(".samples.txt").write_text("\n".join(lines) + "\n")
 
     kinds = sorted(((k, v[0], v[1]) for k, v in by_kind.items()), key=lambda r: -r[1])
     labels = sorted(((k, l, v[0], v[1]) for (k, l), v in by_label.items()), key=lambda r: -r[2])
