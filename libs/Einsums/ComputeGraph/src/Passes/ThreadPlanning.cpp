@@ -17,7 +17,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
-#include <queue>
+#include <limits>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -143,21 +143,48 @@ unsigned next_rung(std::vector<unsigned> const &rungs, unsigned width) {
 /// the first runs its nodes one at a time. Measured against an exact solver on the DLPNO pair
 /// bodies, judging by the bound left the plans 23% longer than optimal, often longer than not
 /// widening at all, and judging by this schedule matched the optimum.
+/// The buffers one admission simulation needs, kept across the widening search's rounds so a
+/// round does not pay three allocations the size of the graph.
+struct AdmissionScratch {
+    std::vector<std::size_t>                    ready;   ///< heap, highest priority on top
+    std::vector<std::pair<double, std::size_t>> running; ///< heap, earliest finish on top
+    std::vector<std::size_t>                    waiting_on;
+};
+
+/**
+ * Simulated makespan of a list schedule under @p width on @p p units.
+ *
+ * Stops as soon as the clock passes @p limit and returns the time it reached. The clock never moves
+ * backwards, so any answer above @p limit is the right answer to "is the schedule longer than
+ * @p limit", which is the only question the widening search asks of a step it may reject; the
+ * search passes infinity wherever it needs the makespan itself.
+ */
 double simulate_admission(DependencyInfo const &deps, std::vector<double> const &times, std::vector<unsigned> const &width,
-                          std::vector<double> const &bottom, unsigned p) {
+                          std::vector<double> const &bottom, unsigned p, AdmissionScratch &scratch,
+                          double limit = std::numeric_limits<double>::infinity()) {
     std::size_t const n = times.size();
-    // Ready nodes, highest priority on top: longer path to a sink, then the earlier position.
+    // Ready nodes, highest priority on top: longer path to a sink, then the earlier position. A
+    // strict total order, so the pop sequence does not depend on how the heap stores ties.
     auto const runs_first = [&](std::size_t a, std::size_t b) { return bottom[a] != bottom[b] ? bottom[a] < bottom[b] : a > b; };
-    std::priority_queue<std::size_t, std::vector<std::size_t>, decltype(runs_first)> ready(runs_first);
     // Running nodes, earliest finish on top.
     using Finish = std::pair<double, std::size_t>;
-    std::priority_queue<Finish, std::vector<Finish>, std::greater<>> running;
+    auto const finish_later = std::greater<Finish>{};
 
-    std::vector<std::size_t> waiting_on(n, 0);
+    auto &ready      = scratch.ready;
+    auto &running    = scratch.running;
+    auto &waiting_on = scratch.waiting_on;
+    ready.clear();
+    running.clear();
+    waiting_on.assign(n, 0);
+    auto const push_ready = [&](std::size_t i) {
+        ready.push_back(i);
+        std::ranges::push_heap(ready, runs_first);
+    };
+
     for (std::size_t i = 0; i < n; i++) {
         waiting_on[i] = deps.predecessors[i].size();
         if (waiting_on[i] == 0) {
-            ready.push(i);
+            push_ready(i);
         }
     }
     auto const units = [&](std::size_t i) { return std::min(std::max(width[i], 1U), p); };
@@ -166,24 +193,30 @@ double simulate_admission(DependencyInfo const &deps, std::vector<double> const 
     double      now        = 0.0;
     std::size_t finished   = 0;
     while (finished < n) {
-        while (!ready.empty() && units(ready.top()) <= free_units) {
-            std::size_t const i = ready.top();
-            ready.pop();
+        while (!ready.empty() && units(ready.front()) <= free_units) {
+            std::ranges::pop_heap(ready, runs_first);
+            std::size_t const i = ready.back();
+            ready.pop_back();
             free_units -= units(i);
-            running.emplace(now + times[i], i);
+            running.emplace_back(now + times[i], i);
+            std::ranges::push_heap(running, finish_later);
         }
         if (running.empty()) {
             break; // unreachable on an acyclic graph; a guard, not a case
         }
-        now = running.top().first;
-        while (!running.empty() && running.top().first <= now) {
-            std::size_t const i = running.top().second;
-            running.pop();
+        now = running.front().first;
+        if (now > limit) {
+            return now;
+        }
+        while (!running.empty() && running.front().first <= now) {
+            std::ranges::pop_heap(running, finish_later);
+            std::size_t const i = running.back().second;
+            running.pop_back();
             free_units += units(i);
             finished++;
             for (std::size_t const succ : deps.successors[i]) {
                 if (--waiting_on[succ] == 0) {
-                    ready.push(succ);
+                    push_ready(succ);
                 }
             }
         }
@@ -418,9 +451,28 @@ ThreadPlanning::SubPlan ThreadPlanning::plan_graph(Graph &graph, unsigned p) {
     for (std::size_t i = 0; i < n; i++) {
         exhausted[i] = cost[i].frozen ? 1 : 0;
     }
+    // t_i(width_i), kept current as widths move: a round changes one node's width, so it re-prices
+    // that node and no other. Pricing walks the speedup curves, and doing it for every node on every
+    // round was most of what a large graph's search cost.
     std::vector<double> times(n, 0.0);
+    for (std::size_t i = 0; i < n; i++) {
+        times[i] = time_at(i, width[i]);
+    }
     std::vector<double> bottom(n, 0.0);
     std::vector<double> top(n, 0.0);
+
+    // Each node's next rung and its time there, for the candidate scan; re-priced with the node.
+    std::vector<unsigned> next_width(n, 0);
+    std::vector<double>   next_time(n, 0.0);
+    auto const            price_next = [&](std::size_t i) {
+        next_width[i] = next_rung(rungs, width[i]);
+        next_time[i]  = next_width[i] != 0 ? time_at(i, next_width[i]) : 0.0;
+    };
+    for (std::size_t i = 0; i < n; i++) {
+        if (exhausted[i] == 0) {
+            price_next(i);
+        }
+    }
 
     // Longest path to a sink (bottom) and from a source (top), both in
     // estimated time. Positions are topological, so one sweep each way is
@@ -430,7 +482,6 @@ ThreadPlanning::SubPlan ThreadPlanning::plan_graph(Graph &graph, unsigned p) {
         double critical = 0.0;
         double area_sum = 0.0;
         for (std::size_t i = 0; i < n; i++) {
-            times[i] = time_at(i, width[i]);
             area_sum += static_cast<double>(width[i]) * times[i];
         }
         for (std::size_t k = n; k-- > 0;) {
@@ -451,8 +502,9 @@ ThreadPlanning::SubPlan ThreadPlanning::plan_graph(Graph &graph, unsigned p) {
         return std::pair<double, double>{critical, area_sum / static_cast<double>(p)};
     };
 
+    AdmissionScratch admission;
     auto [cp, area]       = recompute();
-    double scheduled      = simulate_admission(deps, times, width, bottom, p);
+    double scheduled      = simulate_admission(deps, times, width, bottom, p, admission);
     result.before_us      = scheduled;
     result.cp_before_us   = cp;
     result.area_before_us = area;
@@ -463,6 +515,8 @@ ThreadPlanning::SubPlan ThreadPlanning::plan_graph(Graph &graph, unsigned p) {
     // improvement and must not be able to leave the graph standing on one.
     std::vector<unsigned> best_widths   = width;
     double                best_makespan = scheduled;
+    std::size_t           rounds_taken  = 0;
+    std::size_t           rounds_undone = 0;
 
     if (p > 1) {
         // Each round either widens a node one rung or freezes one out of the
@@ -477,11 +531,11 @@ ThreadPlanning::SubPlan ThreadPlanning::plan_graph(Graph &graph, unsigned p) {
                 if (exhausted[i] != 0 || top[i] + bottom[i] < cp - kEpsilonUs) {
                     continue; // frozen, or not on a critical path
                 }
-                unsigned const wider = next_rung(rungs, width[i]);
+                unsigned const wider = next_width[i];
                 if (wider == 0) {
                     continue;
                 }
-                double const t_wide = time_at(i, wider);
+                double const t_wide = next_time[i];
                 double const gain   = times[i] - t_wide;
                 if (gain <= kEpsilonUs) {
                     continue;
@@ -500,10 +554,14 @@ ThreadPlanning::SubPlan ThreadPlanning::plan_graph(Graph &graph, unsigned p) {
                 break;
             }
 
-            unsigned const previous = width[candidate];
-            width[candidate]        = candidate_width;
-            auto [cp2, area2]       = recompute();
-            double const scheduled2 = simulate_admission(deps, times, width, bottom, p);
+            unsigned const previous      = width[candidate];
+            double const   previous_time = times[candidate];
+            width[candidate]             = candidate_width;
+            times[candidate]             = next_time[candidate];
+            auto [cp2, area2]            = recompute();
+            // Cut off past the acceptance threshold: beyond it the step is rejected, and the
+            // makespan of a rejected step is never read.
+            double const scheduled2 = simulate_admission(deps, times, width, bottom, p, admission, scheduled + kEpsilonUs);
 
             // A step is taken when it does not make the simulated schedule
             // longer. It is not REQUIRED to shorten it, because the graph this
@@ -516,6 +574,8 @@ ThreadPlanning::SubPlan ThreadPlanning::plan_graph(Graph &graph, unsigned p) {
                 cp        = cp2;
                 area      = area2;
                 scheduled = scheduled2;
+                rounds_taken++;
+                price_next(candidate);
                 if (scheduled < best_makespan - kEpsilonUs) {
                     best_makespan = scheduled;
                     best_widths   = width;
@@ -524,6 +584,8 @@ ThreadPlanning::SubPlan ThreadPlanning::plan_graph(Graph &graph, unsigned p) {
             }
 
             width[candidate] = previous;
+            times[candidate] = previous_time;
+            rounds_undone++;
             auto reverted    = recompute();
             cp               = reverted.first;
             area             = reverted.second;
@@ -540,6 +602,9 @@ ThreadPlanning::SubPlan ThreadPlanning::plan_graph(Graph &graph, unsigned p) {
 
     // Final widths, and the priorities that order admission under them.
     width = best_widths;
+    for (std::size_t i = 0; i < n; i++) {
+        times[i] = time_at(i, width[i]);
+    }
     // Not `far`: <windows.h> still defines it as an empty legacy segment
     // keyword, so a binding by that name expands to nothing there.
     auto [final_cp, final_area] = recompute();
@@ -560,7 +625,11 @@ ThreadPlanning::SubPlan ThreadPlanning::plan_graph(Graph &graph, unsigned p) {
 
     result.cp_us       = cp;
     result.area_us     = area;
-    result.makespan_us = simulate_admission(deps, times, width, bottom, p);
+    result.makespan_us = simulate_admission(deps, times, width, bottom, p, admission);
+    // What the search cost, beside what it bought: a round is a sweep and a simulation over the
+    // whole graph, so the count is how a slow plan explains itself.
+    report(1, fmt::format("searched {} node(s) in {} round(s): {} widening(s) kept, {} undone", n, rounds_taken + rounds_undone,
+                          rounds_taken, rounds_undone));
     return result;
 }
 
