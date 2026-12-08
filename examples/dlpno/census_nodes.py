@@ -47,14 +47,26 @@ def main():
 
     by_kind = defaultdict(lambda: [0.0, 0])
     by_label = defaultdict(lambda: [0.0, 0])
-    totals = {"replays": 0, "wall_ms": 0.0, "node_ms": 0.0}
+    totals = {"replays": 0, "wall_ms": 0.0, "node_ms": 0.0,
+              # Python-side wall of Graph.execute, split by first vs later execute of a graph.
+              # The gap to wall_ms is per-execute work last_run() does not record (planning, lowering).
+              "py_first_ms": 0.0, "py_repeat_ms": 0.0, "run_first_ms": 0.0, "run_repeat_ms": 0.0,
+              "first_executes": 0, "repeat_executes": 0}
+    executed = set()
     original = cg.Graph.execute
 
     def tally(self, *a, **kw):
+        t = time.perf_counter()
         result = original(self, *a, **kw)
+        py_ms = (time.perf_counter() - t) * 1e3
         run = self.last_run()
         totals["replays"] += 1
         totals["wall_ms"] += run.wall_ms
+        which = "repeat" if id(self) in executed else "first"
+        executed.add(id(self))
+        totals[f"py_{which}_ms"] += py_ms
+        totals[f"run_{which}_ms"] += run.wall_ms
+        totals[f"{which}_executes"] += 1
         for n in run.nodes:
             kind = str(n.kind).replace("OpKind.", "")
             label = re.sub(r"\d+", "#", n.label)[:140]
@@ -149,6 +161,9 @@ def main():
     out.write_text(json.dumps(report, indent=1))
     print(f"graph replays {totals['replays']}, replay wall {totals['wall_ms'] / 1e3:.2f} s of dlpno "
           f"{result['t_dlpno_s']:.2f} s")
+    for which in ("first", "repeat"):
+        print(f"  {which:6s} executes {totals[which + '_executes']:5d}: python wall {totals['py_' + which + '_ms'] / 1e3:8.2f} s, "
+              f"last_run wall {totals['run_' + which + '_ms'] / 1e3:8.2f} s")
     for k, ms, n in kinds[:25]:
         print(f"  {k:28s} {ms / 1e3:9.3f} s  {n:9d} runs")
     for k, l, ms, n in labels[:30]:
