@@ -19,6 +19,8 @@
 #include <algorithm>
 #include <cmath>
 #include <complex>
+#include <cstddef>
+#include <exception>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -27,6 +29,10 @@
 #include <tuple>
 #include <utility>
 #include <vector>
+
+#ifdef _OPENMP
+#    include <omp.h>
+#endif
 
 EINSUMS_NAMESPACE_BEGIN(compute_graph)
 
@@ -50,6 +56,13 @@ EINSUMS_NAMESPACE_BEGIN(compute_graph)
  * its components in registration order, one @c dot per component, which is what the cross-implementation bit-identity gate rests on: one
  * dot over the concatenated components would reduce in a different order. The per-solve copy of B is normalized by its largest element
  * before the solve, and a singular B drops the oldest history pair and retries.
+ *
+ * @par Threads
+ * The pairs are independent, so the copies, the per-component dots and the extrapolation run across
+ * the caller's OpenMP width, one pair per task, each worker presenting ONE thread to the vendor. Every
+ * BLAS call is the call the serial loop made, and the per-component dots are summed in registration
+ * order after the team joins, so the result does not depend on the width. Inside an enclosing parallel
+ * region (a loop predicate run by a team) the pairs run on the calling thread.
  *
  * @par Operand binding
  * @ref add_pair binds to the storage the operand holds AT THAT MOMENT, the way a view does. Rebinding or resizing an amplitude or a step
@@ -117,6 +130,8 @@ APIARY_INSTANTIATE_AS("DiisAcceleratorZ", DiisAccelerator<std::complex<double>>)
 
         // Small BLAS-1 calls lose to a per-call thread team (measured 8x at (T) scale), and serial also fixes the reduction order of the
         // B entries, so the coefficients do not depend on the thread count.
+        // Read before the serial scope, which pins this thread's OpenMP width to one.
+        _team = pair_team();
         blas::SerialVendorScope const serial;
         snapshot();
         extrapolate();
@@ -165,6 +180,49 @@ APIARY_INSTANTIATE_AS("DiisAcceleratorZ", DiisAccelerator<std::complex<double>>)
 
     /// Whether the raw-pointer paths may be used at all for this element type.
     static constexpr bool kRawPathAvailable = blas::IsBlasableV<T>;
+
+    /// The width the pair loops may use: the caller's OpenMP width, or one inside a team.
+    static int pair_team() {
+#ifdef _OPENMP
+        return omp_in_parallel() ? 1 : std::max(1, omp_get_max_threads());
+#else
+        return 1;
+#endif
+    }
+
+    /// Runs @p body for every pair index in [0, n), across @ref _team threads when there is more than one.
+    /// Each worker presents one thread to the vendor, as the serial loop's caller does; the first exception
+    /// a body throws is rethrown on the calling thread once the team joins.
+    template <typename Body>
+    void for_each_pair(size_t n, Body &&body) const {
+#ifdef _OPENMP
+        if (_team > 1 && n > 1) {
+            std::exception_ptr failure;
+#    pragma omp parallel num_threads(_team)
+            {
+                blas::SerialVendorScope const serial;
+#    pragma omp for schedule(dynamic, 1)
+                for (std::ptrdiff_t c = 0; c < static_cast<std::ptrdiff_t>(n); c++) {
+                    try {
+                        body(static_cast<size_t>(c));
+                    } catch (...) {
+#    pragma omp critical(einsums_diis_failure)
+                        if (!failure) {
+                            failure = std::current_exception();
+                        }
+                    }
+                }
+            }
+            if (failure) {
+                std::rethrow_exception(failure);
+            }
+            return;
+        }
+#endif
+        for (size_t c = 0; c < n; c++) {
+            body(c);
+        }
+    }
 
     static double real_part(T const &v) {
         if constexpr (IsComplexV<T>) {
@@ -239,18 +297,18 @@ APIARY_INSTANTIATE_AS("DiisAcceleratorZ", DiisAccelerator<std::complex<double>>)
         }
 
         Snapshot snap;
-        snap.t.reserve(n);
-        snap.e.reserve(n);
-        for (size_t c = 0; c < n; c++) {
+        snap.t.resize(n);
+        snap.e.resize(n);
+        for_each_pair(n, [&](size_t c) {
             auto st = recycled_t.empty() ? std::make_unique<RuntimeTensor<T>>("diis amplitude", dims_of(_amplitude_views[c]))
                                          : std::move(recycled_t[c]);
             copy_operand(_amplitudes[c], _amplitude_views[c], *st);
             auto se =
                 recycled_e.empty() ? std::make_unique<RuntimeTensor<T>>("diis step", dims_of(_step_views[c])) : std::move(recycled_e[c]);
             copy_operand(_steps[c], _step_views[c], *se);
-            snap.t.push_back(std::move(st));
-            snap.e.push_back(std::move(se));
-        }
+            snap.t[c] = std::move(st);
+            snap.e[c] = std::move(se);
+        });
         snap.id = _next_id++;
         _history.push_back(std::move(snap));
 
@@ -278,9 +336,13 @@ APIARY_INSTANTIATE_AS("DiisAcceleratorZ", DiisAccelerator<std::complex<double>>)
         if (auto it = _dot_cache.find(key); it != _dot_cache.end()) {
             return it->second;
         }
+        // One dot per component, summed in registration order whatever the width.
+        size_t const        n = _history[p].e.size();
+        std::vector<double> parts(n);
+        for_each_pair(n, [&](size_t c) { parts[c] = real_part(snapshot_dot(*_history[p].e[c], *_history[q].e[c])); });
         double v = 0.0;
-        for (size_t c = 0; c < _history[p].e.size(); c++) {
-            v += real_part(snapshot_dot(*_history[p].e[c], *_history[q].e[c]));
+        for (size_t c = 0; c < n; c++) {
+            v += parts[c];
         }
         _dot_cache.emplace(key, v);
         return v;
@@ -330,7 +392,7 @@ APIARY_INSTANTIATE_AS("DiisAcceleratorZ", DiisAccelerator<std::complex<double>>)
             }
 
             double const *coeff = rhs.data();
-            for (size_t c = 0; c < _amplitudes.size(); c++) {
+            for_each_pair(_amplitudes.size(), [&](size_t c) {
                 Operand const &amplitude = _amplitudes[c];
                 if (amplitude.flat) {
                     auto const n = static_cast<blas::int_t>(amplitude.size);
@@ -344,12 +406,13 @@ APIARY_INSTANTIATE_AS("DiisAcceleratorZ", DiisAccelerator<std::complex<double>>)
                         linear_algebra::axpby(static_cast<T>(coeff[s]), *_history[s].t[c], static_cast<T>(1.0), &_amplitude_views[c]);
                     }
                 }
-            }
+            });
             return;
         }
     }
 
     size_t _k;
+    int    _team{1}; ///< Width of the pair loops for the step in progress; see @ref pair_team.
 
     std::vector<RuntimeTensorView<T>>      _amplitude_views;
     std::vector<RuntimeTensorView<T>>      _step_views;

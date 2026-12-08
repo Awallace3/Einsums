@@ -363,13 +363,17 @@ TEST_CASE("DiisAccelerator - the step does not depend on the thread count", "[Co
     // the duration of a step so its coefficients are a function of the inputs
     // alone. The components here are past the width at which the vendor starts
     // threading a dot, which is the only size where this can be observed.
+    //
+    // The pairs themselves run across the team (one pair per task), so there are
+    // more of them than a small team has threads: the per-component dots must
+    // still be summed in registration order, whichever thread computed each.
     int const available = omp_get_max_threads();
     if (available < 2) {
         SUCCEED("one thread available, nothing to compare against");
         return;
     }
 
-    constexpr size_t n = 40000, pairs = 3, steps = 6;
+    constexpr size_t n = 40000, pairs = 9, steps = 6;
 
     auto run = [&](int width) {
         int const prior = omp_get_max_threads();
