@@ -17,12 +17,13 @@ import numpy as np
 import psi4
 
 from . import integrals
+from . import spaces as sp
 from . import tensors as ten
 from .reference import Reference
 from .thresholds import Thresholds
 
 __all__ = ["from_psi4", "raw_three_index", "aux_metric", "localize", "ao_dipole",
-           "grid_block_provider", "DFHelperSource", "ScreenedQiaSource"]
+           "grid_block_provider", "DFHelperSource", "ScreenedQiaSource", "CuestSource"]
 
 
 def localize(basis, C_act_occ, kind="BOYS"):
@@ -193,6 +194,10 @@ def from_psi4(wfn, aux=None, localization="BOYS", freeze_core=False,
         Build the dense ``(Q|mn)`` with ``MintsHelper::ao_eri``. Slower and
         unthreaded, and required for :func:`dlpno.reference_io.save_reference`,
         which freezes buffers and cannot freeze a live source.
+    ``"cuest"``
+        Attach a :class:`CuestSource`: the integrals are built on the GPU by
+        cuEST, the same producer psi4's GPU DLPNO uses, and serve all three
+        kinds, so the coupled-cluster layers can use it.
 
     ``thresholds`` supplies the screened source's three tolerances and is
     ignored by the other two. It is the solver's own
@@ -201,9 +206,10 @@ def from_psi4(wfn, aux=None, localization="BOYS", freeze_core=False,
     also why a caller that means to compare against psi4 should hand over the
     same object it hands the solver, not a fresh default.
     """
-    if integrals not in ("dfhelper", "dense", "screened"):
+    if integrals not in ("dfhelper", "dense", "screened", "cuest"):
         raise ValueError(
-            f"from_psi4: integrals must be 'dfhelper', 'screened' or 'dense', got {integrals!r}")
+            "from_psi4: integrals must be 'dfhelper', 'screened', 'dense' or 'cuest', "
+            f"got {integrals!r}")
     primary = wfn.basisset()
     mol = wfn.molecule()
     if aux is None:
@@ -223,6 +229,8 @@ def from_psi4(wfn, aux=None, localization="BOYS", freeze_core=False,
         source = None
     elif integrals == "dfhelper":
         source = DFHelperSource(primary, aux, schwarz_cutoff=schwarz_cutoff, nthreads=nthreads)
+    elif integrals == "cuest":
+        source = CuestSource(primary, aux)
     else:
         cut = thresholds if thresholds is not None else Thresholds()
         source = ScreenedQiaSource(primary, aux, S,
@@ -540,3 +548,111 @@ class ScreenedQiaSource:
                 f"(domains T_CUT_CLMO {self._t_cut_clmo:.0e} / T_CUT_CPAO {self._t_cut_cpao:.0e}, "
                 f"AO ints {self._ao_ints_tol:.0e} kept {100.0 * computed / max(offered, 1):.0f}% "
                 f"of {offered} shell pairs)")
+
+
+class CuestSource:
+    """A :class:`~dlpno.integrals.ThreeIndexSource` built on the GPU by cuEST.
+
+    It drives psi4's ``cuESTRawDF``, which holds a cuEST density-fitting plan and
+    ``J^{+1/2}`` on the device and returns the raw ``(Q|l r)`` for any pair of
+    coefficient matrices. cuEST itself only produces metric-fitted integrals, so
+    the raw ones are recovered by multiplying by ``J^{+1/2}`` on the device -
+    exactly what psi4's own GPU DLPNO does before it fits per domain, so a
+    comparison against that code compares like with like. The round trip through
+    a metric conditioned near 1e7 costs about 1e-9 relative, far below the PNO
+    truncation the energies carry.
+
+    It serves all three kinds from one plan, which is what lets the
+    coupled-cluster layers take their integrals from cuEST. The domains in the
+    demand are not consulted: like :class:`~dlpno.integrals.DenseSource`, this
+    builds every block, but at GPU speed. Each block comes back to the host in
+    the auxiliary-index-fastest layout, so it lands in a column-major tensor as
+    a memcpy.
+
+    The screening threshold mirrors psi4's GPU DLPNO: the smaller of psi4's
+    ``INTS_TOLERANCE`` and ``DLPNO_AO_INTS_TOL``.
+
+    ``cuESTRawDF`` is not in released psi4 (it is on the ``dlpno-cuda-einsums``
+    branch), and its absence is reported as a clear error.
+    """
+
+    def __init__(self, primary, aux, max_device_bytes=0, pq_threshold=None):
+        if not hasattr(psi4.core, "cuESTRawDF"):
+            raise RuntimeError(
+                "this psi4 has no core.cuESTRawDF, which CuestSource needs; build psi4's "
+                "dlpno-cuda-einsums branch with ENABLE_cuEST=ON, or use another integral source")
+        if pq_threshold is None:
+            pq_threshold = min(psi4.core.get_global_option("INTS_TOLERANCE"),
+                               psi4.core.get_option("DLPNO", "DLPNO_AO_INTS_TOL"))
+        self._primary = primary
+        self._aux = aux
+        self._max_device_bytes = int(max_device_bytes)
+        self._pq = float(pq_threshold)
+        self._ints = None
+        self._spaces = None
+        self._kinds = ()
+        self._blocks = {}
+
+    @property
+    def screening_threshold(self) -> float:
+        """cuEST's AO pair-list cutoff: a negligible-integral screening only."""
+        return self._pq
+
+    def declare(self, spaces, demand) -> None:
+        integrals.check_kinds(self, demand)
+        self._spaces = spaces
+        self._kinds = tuple(demand.kinds)
+        # Plan and J^{+1/2} now, so build() is transforms only.
+        self._ints = psi4.core.cuESTRawDF(self._primary, self._aux,
+                                          max_device_bytes=self._max_device_bytes,
+                                          pq_threshold=self._pq)
+
+    def _raw(self, name, annotation, C_a, C_b):
+        """``(Q|a b)`` as a column-major tensor, Q fastest.
+
+        cuESTRawDF's aux_fastest layout is C-order ``[l][r][Q]``; taking
+        ``l = b`` and ``r = a`` makes it the column-major ``(Q, a, b)`` buffer.
+        """
+        arr = self._ints.compute(C_b, C_a, aux_fastest=True)
+        return sp.annotate(ten.from_numpy_reversed(name, arr), annotation)
+
+    def build(self) -> None:
+        if self._ints is None:
+            raise RuntimeError("declare() before build()")
+        C_lmo = np.asarray(self._spaces.C_lmo)
+        C_pao = np.asarray(self._spaces.C_pao)
+        if "q_ia" in self._kinds:
+            self._blocks["q_ia"] = self._raw("(Q|i u)", sp.Q_IA, C_lmo, C_pao)
+        if "q_ij" in self._kinds:
+            self._blocks["q_ij"] = self._raw("(Q|i j)", sp.Q_IJ, C_lmo, C_lmo)
+        if "q_ab" in self._kinds:
+            self._blocks["q_ab"] = self._raw("(Q|u v)", sp.Q_AB, C_pao, C_pao)
+
+    def _block(self, kind):
+        hit = self._blocks.get(kind)
+        if hit is None:
+            raise RuntimeError(f"{kind}() before build(), or not declared "
+                               f"(declared: {', '.join(self._kinds) or 'nothing'})")
+        return hit
+
+    def q_ia(self):
+        return self._block("q_ia")
+
+    def q_ij(self):
+        return self._block("q_ij")
+
+    def q_ab(self):
+        return self._block("q_ab")
+
+    def timings(self):
+        """Seconds per device stage: plan, metric, transform, unfit, d2h."""
+        return dict(self._ints.timings()) if self._ints is not None else {}
+
+    def describe(self):
+        parts = []
+        for kind, label in (("q_ia", "(Q|iu)"), ("q_ij", "(Q|ij)"), ("q_ab", "(Q|uv)")):
+            if kind in self._blocks:
+                parts.append(f"{label} {' x '.join(map(str, ten.shape(self._blocks[kind])))}")
+        t = self.timings()
+        stages = ", ".join(f"{k}={v:.3f}s" for k, v in t.items())
+        return f"{'; '.join(parts)} (cuEST raw, pq {self._pq:.0e}; {stages})"
